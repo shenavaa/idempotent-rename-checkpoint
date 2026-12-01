@@ -8,10 +8,13 @@ import static org.junit.Assert.assertTrue;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FilterFileSystem;
+import org.apache.hadoop.fs.HarFileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.spark.sql.execution.streaming.CheckpointFileManager;
 import org.apache.spark.sql.execution.streaming.FileSystemBasedCheckpointFileManager;
@@ -81,6 +84,22 @@ public class IdempotentRenameCheckpointFileManagerTest {
     writeAtomic(fm, path, false);
     assertEquals(0, LostReplyFileSystem.injected.get());
     assertTrue(new File(dir, "offsets-2").exists());
+  }
+
+  @Test
+  public void remoteFilesystemCannotAccidentallyUseTheLocalRecoveryProtocol() {
+    conf.set("fs.nonlocal.impl", NonLocalFileSystem.class.getName());
+    Path archive = new Path("nonlocal:///checkpoint");
+    IllegalArgumentException rejected = assertThrows(IllegalArgumentException.class,
+        () -> new IdempotentRenameCheckpointFileManager(archive, conf));
+    assertTrue(rejected.getMessage(), rejected.getMessage().contains("locally mounted POSIX"));
+  }
+
+  /** A non-local backend identifiable without mounting anything or opening a network connection. */
+  public static class NonLocalFileSystem extends FilterFileSystem {
+    public NonLocalFileSystem() { super(new HarFileSystem()); }
+    @Override public URI getUri() { return URI.create("nonlocal:///"); }
+    @Override public void initialize(URI name, Configuration config) { setConf(config); }
   }
 
   @Test
@@ -157,9 +176,8 @@ public class IdempotentRenameCheckpointFileManagerTest {
 
   @Test
   public void inodeIsReadableForPlainLocalCheckpointPath() throws Exception {
-    // A plain local path is what a shared mount looks like to Spark. With the EMR image's jars it
-    // resolves to Hive's ProxyLocalFileSystem (a LocalFileSystem subclass), upstream to
-    // LocalFileSystem. The inode must be readable in both cases.
+    // A plain local path is what a shared mount looks like to Spark. Even when the classpath
+    // supplies a LocalFileSystem wrapper, the manager should find the local inode.
     File f = new File(dir, "plain");
     Files.write(f.toPath(), new byte[] {1});
     Path p = new Path(f.getAbsolutePath());
@@ -185,29 +203,23 @@ public class IdempotentRenameCheckpointFileManagerTest {
   }
 
   @Test
-  public void overwriteOnDefaultLocalPathBehavesLikeStockManager() throws Exception {
-    // What a plain local path resolves to depends on the classpath (LocalFileSystem upstream, Hive's
-    // ProxyLocalFileSystem with the EMR image jars). Whatever stock Spark does there, the new
-    // manager must do the same.
+  public void overwriteOnDefaultLocalPathCannotSucceedWithOldContents() throws Exception {
+    // A local wrapper may decline replacement. That is an observable failure, not a successful
+    // commit of the old data as the new version.
     Configuration plain = new Configuration();
     Path root = new Path(dir.getAbsolutePath());
-    int stock = overwriteTwice(new FileSystemBasedCheckpointFileManager(root, plain),
-        new Path(new File(dir, "ow-stock").getAbsolutePath()));
-    int mine = overwriteTwice(new IdempotentRenameCheckpointFileManager(root, plain),
-        new Path(new File(dir, "ow-mine").getAbsolutePath()));
-    System.out.println("OVERWRITE_RESULT stock=" + stock + " prototype=" + mine);
-    assertEquals(stock, mine);
-  }
-
-  private static int overwriteTwice(CheckpointFileManager fm, Path path) throws IOException {
-    for (int v : new int[] {5, 6}) {
-      org.apache.spark.sql.execution.streaming.CheckpointFileManager.CancellableFSDataOutputStream out =
-          fm.createAtomic(path, true);
-      out.writeInt(v);
-      out.close();
+    CheckpointFileManager fm = new IdempotentRenameCheckpointFileManager(root, plain);
+    Path path = new Path(root, "replacement");
+    writeBytes(fm, path, new byte[] {5});
+    int expected = 6;
+    try {
+      writeBytes(fm, path, new byte[] {6});
+    } catch (IOException refused) {
+      expected = 5;
     }
     try (java.io.DataInputStream in = fm.open(path)) {
-      return in.readInt();
+      assertEquals(expected, in.readUnsignedByte());
+      assertEquals(-1, in.read());
     }
   }
 

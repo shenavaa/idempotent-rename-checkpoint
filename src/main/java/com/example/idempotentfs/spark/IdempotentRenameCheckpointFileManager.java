@@ -1,15 +1,20 @@
 package com.example.idempotentfs.spark;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
-import java.nio.file.Paths;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.ChecksumFileSystem;
+import org.apache.hadoop.fs.FileAlreadyExistsException;
+import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.FilterFileSystem;
 import org.apache.hadoop.fs.Path;
@@ -30,8 +35,9 @@ import org.slf4j.LoggerFactory;
  * <p>Approach: before renaming, remember the inode of the (UUID-named, writer-private) temp file.
  * If the rename then fails, the source is gone, and the destination carries the same inode, then our
  * own rename already took effect and only the reply was lost, so the call is reported as successful.
- * In every other case the original exception is rethrown unchanged. If the inode cannot be read
- * (non-local file system, no unix:ino support) the behaviour is identical to the default manager.
+ * A checksummed write also needs its matching checksum. An unconfirmed I/O failure fails the write;
+ * an existing destination by itself is never evidence of a successful overwrite. This is a
+ * FileSystem-based manager for a locally mounted POSIX filesystem, not Spark's FileContext default.
  *
  * <p>Enable with:
  * <pre>
@@ -47,6 +53,12 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
   private static final AtomicLong RECOVERED_AFTER_REFRESH = new AtomicLong();
   private static final AtomicBoolean INODE_FALLBACK_WARNED = new AtomicBoolean();
 
+  private final RawLocalFileSystem local;
+  private final ChecksumFileSystem checksums;
+
+  private enum Evidence { DIRECT, AFTER_REFRESH }
+  private record Recovery(IOException failure, long inode, Evidence evidence) { }
+
   /** How many of the recovered renames were only visible after refreshing the directory. */
   public static long recoveredAfterRefreshCount() {
     return RECOVERED_AFTER_REFRESH.get();
@@ -60,84 +72,177 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
   /** Required by CheckpointFileManager.create(): looked up reflectively as (Path, Configuration). */
   public IdempotentRenameCheckpointFileManager(Path path, Configuration hadoopConf) {
     super(path, hadoopConf);
+    FileSystem underlying = fs();
+    ChecksumFileSystem found = null;
+    for (int depth = 0; depth < 8 && underlying instanceof FilterFileSystem; depth++) {
+      FileSystem next = ((FilterFileSystem) underlying).getRawFileSystem();
+      if (next == underlying) break;
+      if (found == null && underlying instanceof ChecksumFileSystem) {
+        found = (ChecksumFileSystem) underlying;
+      }
+      underlying = next;
+    }
+    local = underlying instanceof RawLocalFileSystem ? (RawLocalFileSystem) underlying : null;
+    if (local == null) {
+      throw new IllegalArgumentException("Checkpoint recovery requires a locally mounted POSIX filesystem; got "
+          + fs().getClass().getName() + " for " + path);
+    }
+    checksums = found;
   }
 
   @Override
   public void renameTempFile(Path srcPath, Path dstPath, boolean overwriteIfPossible) {
-    final Long srcInode = inodeOf(srcPath);
-    final Path srcCrc = checksumFileOf(srcPath);
-    final Long srcCrcInode = srcCrc == null ? null : inodeOf(srcCrc);
-    try {
-      super.renameTempFile(srcPath, dstPath, overwriteIfPossible);
-    } catch (Throwable t) {
-      String seen = confirmApplied(srcInode, srcPath, dstPath);
-      if (seen != null) {
-        completeChecksumRename(srcCrc, srcCrcInode, dstPath);
-        RECOVERED.incrementAndGet();
-        LOG.warn("Rename {} -> {} reported '{}' but the source is gone and the destination has the "
-            + "source's inode ({}, seen {}); treating the rename as successful (lost-reply replay).",
-            srcPath, dstPath, t.toString(), srcInode, seen, t);
-        return;
-      }
-      sneakyThrow(t);
-    }
-  }
-
-  /** The side file holding the checksum of {@code path}, or null if this file system has none. */
-  private Path checksumFileOf(Path path) {
-    FileSystem fileSystem = fs();
-    return fileSystem instanceof ChecksumFileSystem
-        ? ((ChecksumFileSystem) fileSystem).getChecksumFile(path) : null;
-  }
-
-  /**
-   * ChecksumFileSystem.rename() renames the data file and then its checksum file. If the data
-   * rename is the one that lost its reply, the second step never ran: finish it, so the destination
-   * is not left with the checksum of a file it replaced (which would fail every later read).
-   */
-  private void completeChecksumRename(Path srcCrc, Long srcCrcInode, Path dstPath) {
-    if (srcCrc == null) {
+    Recovery recovered;
+    try (CheckpointRenameGuard guard = CheckpointRenameGuard.acquire(local.pathToFile(dstPath).toPath())) {
+      recovered = publish(srcPath, dstPath, overwriteIfPossible);
+    } catch (IOException failure) {
+      // Spark's close() *swallows* Hadoop FileAlreadyExistsException in overwrite mode. A failure
+      // that was not confirmed must escape it, retaining the original cause for diagnosis.
+      sneakyThrow(overwriteIfPossible && failure instanceof FileAlreadyExistsException
+          ? new IOException("Could not confirm replacement of " + dstPath, failure) : failure);
       return;
     }
-    try {
-      FileSystem raw = ((ChecksumFileSystem) fs()).getRawFileSystem();
-      Path dstCrc = checksumFileOf(dstPath);
-      if (raw.exists(srcCrc)) {
-        raw.rename(srcCrc, dstCrc);
-      } else if (raw.exists(dstCrc) && (srcCrcInode == null || !srcCrcInode.equals(inodeOf(dstCrc)))) {
-        // The temp file had no checksum, or its checksum is not the one at the destination.
-        raw.delete(dstCrc, false);
-      }
-    } catch (IOException | RuntimeException e) {
-      LOG.warn("Could not move the checksum file {} next to {}", srcCrc, dstPath, e);
+    if (recovered == null) return;
+    RECOVERED.incrementAndGet();
+    if (recovered.evidence() == Evidence.AFTER_REFRESH) RECOVERED_AFTER_REFRESH.incrementAndGet();
+    LOG.warn("Rename {} -> {} confirmed after an I/O failure (inode {}, {}); treating the write "
+        + "as successful.", srcPath, dstPath, recovered.inode(), recovered.evidence(), recovered.failure());
+  }
+
+  private Recovery publish(Path src, Path dst, boolean overwrite) throws IOException {
+    // Never allow Hadoop to interpret a directory destination as "move the temp file inside it".
+    FileStatus existing = statusIfPresent(fs(), dst);
+    if (existing != null) {
+      if (!overwrite) throw new FileAlreadyExistsException("Checkpoint already exists: " + dst);
+      if (existing.isDirectory()) throw new IOException("Checkpoint destination is a directory: " + dst);
     }
+    Long inode = inodeOf(src);
+    ChecksumSnapshot crc = checksums == null || inode == null ? null : snapshotChecksum(src);
+    IOException failure;
+    try {
+      // Inspect the actual return, not super.renameTempFile(): the latter treats false as success
+      // when overwrite is enabled and the *old* file still exists.
+      if (fs().rename(src, dst)) return null;
+      failure = new IOException("rename returned false: " + src + " -> " + dst);
+    } catch (IOException e) {
+      if (isInterruption(e)) throw e;
+      failure = e;
+    }
+    Evidence seen = confirmApplied(inode, fs(), src, dst);
+    if (seen == null) throw failure;
+    if (crc != null) {
+      try {
+        if (completeChecksumRename(crc, dst) == Evidence.AFTER_REFRESH) seen = Evidence.AFTER_REFRESH;
+      } catch (IOException repair) {
+        // A CRC conflict is not a data-file collision. Do not let Spark consume it as one.
+        IOException incomplete = new IOException("Data reached " + dst
+            + " but its checksum was not confirmed", repair);
+        incomplete.addSuppressed(failure);
+        throw incomplete;
+      }
+    }
+    return new Recovery(failure, inode, seen);
+  }
+
+  private static boolean isInterruption(IOException e) {
+    return e instanceof InterruptedIOException || e instanceof ClosedByInterruptException
+        || Thread.currentThread().isInterrupted();
+  }
+
+  private static FileStatus statusIfPresent(FileSystem fileSystem, Path path) throws IOException {
+    try {
+      return fileSystem.getFileStatus(path);
+    } catch (FileNotFoundException e) {
+      return null;
+    }
+  }
+
+  /** No inode is not the same as "there was no checksum": the fallback must not delete a live CRC. */
+  private record ChecksumSnapshot(Path source, Long inode, boolean absent) { }
+
+  private ChecksumSnapshot snapshotChecksum(Path src) throws IOException {
+    Path path = checksums.getChecksumFile(src);
+    Long inode = inodeOf(path);
+    return new ChecksumSnapshot(path, inode, inode == null && !checksums.getRawFileSystem().exists(path));
+  }
+
+  /** Hadoop moves data and checksum separately. On the error path, prove the second move too. */
+  private Evidence completeChecksumRename(ChecksumSnapshot crc, Path dataDst) throws IOException {
+    Path src = crc.source();
+    Path dst = checksums.getChecksumFile(dataDst);
+    FileSystem raw = checksums.getRawFileSystem();
+    if (crc.absent()) {
+      if (raw.exists(src)) throw new IOException("Unexpected checksum at " + src);
+      removeStaleChecksum(raw, dst);
+      return Evidence.DIRECT;
+    }
+    if (crc.inode() == null) throw new IOException("Cannot verify the original checksum inode: " + src);
+    Evidence seen = confirmApplied(crc.inode(), raw, src, dst);
+    if (seen != null) return seen; // the checksum move itself may have lost its reply
+    if (!crc.inode().equals(inodeOf(src))) throw new IOException("Original checksum missing or replaced: " + src);
+    FileStatus existing = statusIfPresent(raw, dst);
+    if (existing != null && !existing.isFile()) throw new IOException("Not a regular checksum file: " + dst);
+
+    IOException failure = null;
+    try {
+      if (!raw.rename(src, dst)) {
+        failure = new IOException("Checksum rename returned false: " + src + " -> " + dst);
+      }
+    } catch (IOException e) {
+      if (isInterruption(e)) throw e;
+      failure = e;
+    }
+    seen = confirmApplied(crc.inode(), raw, src, dst);
+    if (seen == null) {
+      if (failure != null) throw failure;
+      throw new IOException("Checksum move did not put the expected inode at " + dst);
+    }
+    if (failure != null) LOG.warn("Checksum rename {} -> {} failed but was confirmed", src, dst, failure);
+    return seen;
+  }
+
+  private static void removeStaleChecksum(FileSystem raw, Path dst) throws IOException {
+    FileStatus existing = statusIfPresent(raw, dst);
+    if (existing == null) return;
+    if (!existing.isFile()) throw new IOException("Refusing to remove non-file checksum: " + dst);
+    IOException failure = null;
+    try {
+      if (!raw.delete(dst, false)) failure = new IOException("Checksum delete returned false: " + dst);
+    } catch (IOException e) {
+      if (isInterruption(e)) throw e;
+      failure = e;
+    }
+    if (raw.exists(dst)) {
+      if (failure != null) throw failure;
+      throw new IOException("Stale checksum still present: " + dst);
+    }
+    if (failure != null) LOG.warn("Checksum delete failed but absence was confirmed: {}", dst, failure);
   }
 
   /**
    * Non-null only if the source no longer exists and the destination is the very file we renamed.
-   * The value says how the destination was seen: "directly" or "after a directory refresh".
+   * Refresh once to overcome a negative lookup cached before the rename; do not retry the data move.
    */
-  private String confirmApplied(Long srcInode, Path srcPath, Path dstPath) {
+  private Evidence confirmApplied(Long srcInode, FileSystem fileSystem, Path srcPath, Path dstPath) {
     if (srcInode == null) {
       return null;
     }
     try {
-      if (fs().exists(srcPath)) {
+      if (fileSystem.exists(srcPath)) {
         return null;
       }
       if (srcInode.equals(inodeOf(dstPath))) {
-        return "directly";
+        return Evidence.DIRECT;
       }
-      // Spark checked that the destination did not exist just before the rename. The NFS client may
+      // The destination was looked up just before the rename. The NFS client may
       // keep answering "not found" from its lookup cache, because a failed rename does not refresh
       // it. Changing the directory makes the client look the name up on the server again.
       refreshDirectory(dstPath.getParent(), dstPath.getName());
-      if (srcInode.equals(inodeOf(dstPath))) {
-        RECOVERED_AFTER_REFRESH.incrementAndGet();
-        return "after a directory refresh";
+      if (!fileSystem.exists(srcPath) && srcInode.equals(inodeOf(dstPath))) {
+        return Evidence.AFTER_REFRESH;
       }
       return null;
-    } catch (IOException | RuntimeException e) {
+    } catch (IOException e) {
       // Not applied as far as we can tell; the original rename error is rethrown by the caller.
       LOG.warn("Could not confirm whether rename {} -> {} was applied; rethrowing the rename error",
           srcPath, dstPath, e);
@@ -145,48 +250,37 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
     }
   }
 
-  /** Creates and deletes a temp file in {@code dir}, named like Spark's own temp files. */
+  /** A unique directory mutation; never reuse a probe across attempts or clients. */
   void refreshDirectory(Path dir, String name) { // package-private for tests
-    java.nio.file.Path probe =
-        Paths.get(dir.toUri().getPath(), "." + name + "." + UUID.randomUUID() + ".tmp");
+    java.nio.file.Path parent = local.pathToFile(dir == null ? new Path(".") : dir).toPath();
+    java.nio.file.Path probe = parent.resolve(".refresh." + UUID.randomUUID() + ".tmp");
     try {
       Files.createFile(probe);
-    } catch (IOException | RuntimeException e) {
+    } catch (IOException | SecurityException e) {
       LOG.warn("Could not create probe file {} in {}; the directory may not be visible to the client",
           probe, dir, e);
+      return; // Never unlink a name whose creation we could not confirm.
     }
     try {
       Files.deleteIfExists(probe);
-    } catch (IOException | RuntimeException e) {
+    } catch (IOException | SecurityException e) {
       LOG.warn("Could not delete probe file {}; it is left behind in {}", probe, dir, e);
     }
   }
 
   /** The inode of a path on a locally mounted file system (a shared mount, e.g. NFS), else null. */
   Long inodeOf(Path path) { // package-private for tests
-    // Unwrap wrappers (checksum LocalFileSystem, Hive's ProxyLocalFileSystem, other filters) down to
-    // the file system that really does the I/O; only a local one has inodes we can read.
-    FileSystem fileSystem = fs();
-    for (int depth = 0; depth < 8 && fileSystem instanceof FilterFileSystem; depth++) {
-      fileSystem = ((FilterFileSystem) fileSystem).getRawFileSystem();
-    }
-    if (!(fileSystem instanceof RawLocalFileSystem)) {
-      return null;
-    }
     try {
-      Object ino = Files.getAttribute(Paths.get(path.toUri().getPath()), "unix:ino");
+      Object ino = Files.getAttribute(local.pathToFile(path).toPath(), "unix:ino", LinkOption.NOFOLLOW_LINKS);
       return ino == null ? null : ((Number) ino).longValue();
     } catch (NoSuchFileException e) {
       // A missing file says nothing about whether inode numbers can be read, so it is not reported.
       LOG.debug("No file to read the inode of: {}", path);
       return null;
-    } catch (IOException | RuntimeException e) {
-      // RuntimeException also covers UnsupportedOperationException (no unix:ino on this platform).
-      // Falling back to default behaviour is valid, but it silently disables the fix, so say so
-      // once per JVM with the cause and at DEBUG afterwards.
+    } catch (IOException | UnsupportedOperationException | SecurityException e) {
+      // Without an identity a failed write cannot be confirmed. Warn once per JVM, then DEBUG.
       if (INODE_FALLBACK_WARNED.compareAndSet(false, true)) {
-        LOG.warn("Cannot read inode of {}; lost-reply recovery is disabled and renames behave like the "
-            + "default checkpoint manager", path, e);
+        LOG.warn("Cannot read inode of {}; a failed rename without inode evidence cannot be recovered", path, e);
       } else {
         LOG.debug("Cannot read inode of {}: {}", path, e.toString());
       }
@@ -195,7 +289,7 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
   }
 
   @SuppressWarnings("unchecked")
-  private static <T extends Throwable> void sneakyThrow(Throwable t) throws T {
+  private static <T extends Throwable> void sneakyThrow(IOException t) throws T {
     // Spark's Scala signatures declare no checked exceptions but rely on IOException subtypes
     // (e.g. FileAlreadyExistsException) propagating unchanged, so rethrow as-is.
     throw (T) t;

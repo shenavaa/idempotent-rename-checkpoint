@@ -16,8 +16,8 @@ import org.junit.Test;
  * this test fails: the new place must then get a test in StreamingCheckpointFileKindsTest (if it
  * goes through CheckpointFileManager) or be judged separately (if it renames on its own).
  *
- * <p>Lists taken from Spark 3.5.1 (Maven Central) and 3.5.8-amzn-0 (EMR 7.14 image); they differ
- * only in where the batch commit protocol renames.
+ * <p>The expected callers are for Apache Spark 3.5.1. To test a build that moves the batch
+ * output rename, set {@code -Dcheckpoint.test.batchCommitRenameCaller} to its top-level class name.
  */
 public class SparkCheckpointWriteSitesTest {
 
@@ -49,7 +49,7 @@ public class SparkCheckpointWriteSitesTest {
         new String[] {"org/apache/spark/sql/execution/streaming/CheckpointFileManager"}, "createAtomic"));
   }
 
-  /** Only CheckpointFileManager.create() picks the manager, so the configured class is always used. */
+  /** Only the checkpoint factory's top-level class calls these constructors in the scanned jars. */
   @Test
   public void onlyCheckpointFileManagerCreateInstantiatesTheBuiltInManagers() throws Exception {
     assertEquals(set("org.apache.spark.sql.execution.streaming.CheckpointFileManager"),
@@ -60,9 +60,8 @@ public class SparkCheckpointWriteSitesTest {
   }
 
   /**
-   * Every class that renames through Hadoop directly. Only the two managers are covered by
-   * IdempotentRenameCheckpointFileManager (FileContext one is replaced by it when configured); the
-   * others are outside its reach, see the comments.
+   * Direct Hadoop rename callers in the scanned jars. Only the manager call sites can be replaced
+   * by configuring a CheckpointFileManager.
    */
   @Test
   public void directRenameCallersAreKnown() throws Exception {
@@ -77,16 +76,15 @@ public class SparkCheckpointWriteSitesTest {
         "org.apache.spark.rdd.ReliableCheckpointRDD",
         // not covered: file source "cleanSource=archive" (failure is logged, file is skipped)
         "org.apache.spark.sql.execution.streaming.FileStreamSource");
-    SortedSet<String> actual = SparkBytecodeScan.callers(SPARK_JARS, HADOOP_FS, "rename");
-    // not covered: batch output commit (staged absolute paths, dynamic partition overwrite). The
-    // rename sits in HadoopMapReduceCommitProtocol upstream and in CommitProtocolUtils on EMR.
-    boolean upstream = actual.remove("org.apache.spark.internal.io.HadoopMapReduceCommitProtocol");
-    boolean emr = actual.remove("org.apache.spark.internal.io.CommitProtocolUtils");
-    assertTrue("no commit-protocol rename found; the scan may be broken", upstream || emr);
     if (SparkBytecodeScan.jarOf("org.apache.spark.streaming.Checkpoint") != null) {
       // not covered: DStream (legacy Spark Streaming) checkpoint; failures are logged and retried
       expected.add("org.apache.spark.streaming.CheckpointWriter");
     }
-    assertEquals(expected, actual);
+    // Batch output commit is outside checkpoint state. Expect one distinct caller, not an allowlist.
+    String batchCaller = System.getProperty("checkpoint.test.batchCommitRenameCaller",
+        "org.apache.spark.internal.io.HadoopMapReduceCommitProtocol");
+    assertTrue("batch commit caller duplicates another rename caller: " + batchCaller,
+        expected.add(batchCaller));
+    assertEquals(expected, SparkBytecodeScan.callers(SPARK_JARS, HADOOP_FS, "rename"));
   }
 }

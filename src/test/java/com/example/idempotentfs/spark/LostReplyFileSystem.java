@@ -20,8 +20,8 @@ import org.apache.hadoop.fs.RawLocalFileSystem;
  * <p>Two shapes, both possible in Hadoop 3.3.4: RawLocalFileSystem.rename() calls File.renameTo(),
  * which swallows ENOENT and returns false; Hadoop then falls back to FileUtil.copy(), whose
  * getFileStatus(src) throws FileNotFoundException (mode THROW). A FileSystem that just returns
- * false is covered by mode RETURN_FALSE. Mode FAIL_NOT_APPLIED is a genuine failure: the rename is
- * not applied at all, and the manager must not hide it.
+ * false is covered by mode RETURN_FALSE. FAIL_NOT_APPLIED and FALSE_NOT_APPLIED throw or return
+ * false, respectively, without moving anything: the manager must not hide these genuine failures.
  *
  * <p>The fault can be narrowed with {@link #onlyDestinations} (a regex searched in the destination
  * path, so a test can target one kind of checkpoint file) and made random with
@@ -29,10 +29,14 @@ import org.apache.hadoop.fs.RawLocalFileSystem;
  * Delete replies can be lost too, see {@link #loseDeleteReplies}.
  */
 public class LostReplyFileSystem extends RawLocalFileSystem {
-  public enum Mode { THROW, RETURN_FALSE, FAIL_NOT_APPLIED }
+  public enum Mode { THROW, RETURN_FALSE, FAIL_NOT_APPLIED, FALSE_NOT_APPLIED }
 
   public static volatile boolean armed = false;
   public static volatile Mode mode = Mode.THROW;
+  /** Optional independent reply for a selected temp checksum rename (e.g. during repair). */
+  static volatile Mode checksumMode;
+  /** The exact exception to throw in FAIL_NOT_APPLIED mode, if supplied. */
+  static volatile IOException unappliedException;
   public static volatile Pattern onlyDestinations = null;
   public static volatile double probability = 1.0;
   public static volatile boolean loseDeleteReplies = false;
@@ -58,6 +62,8 @@ public class LostReplyFileSystem extends RawLocalFileSystem {
   public static void reset(boolean arm, Mode m) {
     armed = arm;
     mode = m;
+    checksumMode = null;
+    unappliedException = null;
     onlyDestinations = null;
     probability = 1.0;
     loseDeleteReplies = false;
@@ -134,13 +140,22 @@ public class LostReplyFileSystem extends RawLocalFileSystem {
   @Override
   public boolean rename(Path src, Path dst) throws IOException {
     String name = src.getName();
+    boolean checksum = name.endsWith(".tmp.crc");
     boolean candidate = armed
-        && (checksumOnly ? name.endsWith(".tmp.crc")
-            : matchAnyRename || name.endsWith(".tmp") || name.endsWith(".tmp.crc"))
+        && (checksumOnly ? checksum : matchAnyRename || name.endsWith(".tmp") || checksum)
         && selected(dst);
-    if (candidate && mode == Mode.FAIL_NOT_APPLIED) {
+    Mode crcMode = checksumMode;
+    Mode reply = checksum && crcMode != null ? crcMode : mode;
+    if (candidate && (reply == Mode.FAIL_NOT_APPLIED || reply == Mode.FALSE_NOT_APPLIED)) {
       injected.incrementAndGet();
       injectedFor.add(logicalPath(dst));
+      if (reply == Mode.FALSE_NOT_APPLIED) {
+        return false;
+      }
+      IOException error = unappliedException;
+      if (error != null) {
+        throw error;
+      }
       throw new IOException("simulated: rename of " + src + " failed and was not applied");
     }
     boolean applied = super.rename(src, dst);
@@ -151,7 +166,7 @@ public class LostReplyFileSystem extends RawLocalFileSystem {
       if (hook != null) {
         hook.run();
       }
-      if (mode == Mode.RETURN_FALSE) {
+      if (reply == Mode.RETURN_FALSE) {
         return false;
       }
       throw new FileNotFoundException("File " + src + " does not exist (simulated: rename applied, "

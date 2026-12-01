@@ -1,7 +1,9 @@
-# idempotent-rename-checkpoint 0.1.0
+# idempotent-rename-checkpoint 0.1.1-SNAPSHOT
 
 A Structured Streaming `CheckpointFileManager` that tolerates lost replies to RENAME on
-filesystems that do not keep a persistent reply cache.
+filesystems that do not keep a persistent reply cache. This is an evaluation build, not a
+published or supported release. External distribution is pending owner approval; see the
+[release checklist](RELEASE-CHECKLIST.md), including the separate review of repository history.
 
 ## Target filesystem
 
@@ -13,9 +15,15 @@ The manager is written for a shared filesystem (typically NFS 4.1) with these ch
    "file not found", even though the rename succeeded.
 2. **Inode numbers are readable from the mount** (`unix:ino`), so a client can tell whether the
    destination it sees is the file it wrote.
-3. **A rename within one directory is atomic** from the caller's point of view.
-
-If inode numbers cannot be read, the manager behaves exactly like Spark's default manager.
+3. **Same-directory file rename is atomic, and exclusive file creation works across clients.**
+   Driver and executors must see the same POSIX mount at the same path, use the same filename
+   spelling, and have permission to create, rename and unlink files. Hadoop's local paths must
+   map directly to that mount. Validate exclusive create and unlink across clients too: the
+   reservation cannot fence a filesystem replay that removes a later owner's marker.
+4. **Only one live streaming query owns a checkpoint.** Do not share it with another query, a
+   cleanup tool, or a mixture of managers during deployment or rollback. The manager rejects
+   filesystems without a recognized local backing instead of attempting this protocol on a remote
+   Hadoop filesystem or object store. Leave Spark's existing manager in place for those paths.
 
 ## The problem
 
@@ -25,10 +33,17 @@ characteristic above, a lost reply fails the micro-batch, and the query stops.
 
 ## What this library does
 
-`IdempotentRenameCheckpointFileManager` is a drop-in replacement for Spark's default checkpoint
-file manager. Before a rename it records the temp file's inode. If the rename then reports failure,
-and the source is gone and the destination has that same inode, the rename is reported as
-successful. Every other failure is rethrown unchanged, so genuine errors still fail the query.
+The manager uses Hadoop's `FileSystem` API. Spark normally prefers its `FileContext` manager;
+the two are **not** interchangeable on every filesystem. This manager reads the private temp
+file's inode before renaming. On an I/O error or a `false` return, it checks that the source is gone
+and the destination has that inode. If needed it refreshes directory lookups and checks again.
+An existing file is not proof of a successful overwrite. Without inode evidence the write fails.
+
+If Hadoop writes a `.crc` sidecar, recovery must also establish that the correct sidecar reached
+the destination. When the temp file was known not to have a sidecar, a stale destination checksum
+must be absent. If either step cannot be proved, `close()` fails rather than acknowledge a bad
+checkpoint. The original I/O failure is retained in the exception chain; programming errors and
+JVM errors are not treated as rename replies. Confirmed recoveries log a WARN with the cause.
 
 It handles the same write paths as the stock manager: `HDFSMetadataLog` (offsets, commits, sink and
 source logs), `StreamMetadata`, the HDFS and RocksDB state stores (including changelog
@@ -39,9 +54,10 @@ or the batch output commit protocol. These rename files outside the checkpoint m
 
 ## Requirements
 
-- Spark 3.5.x (tested with 3.5.1 from Maven Central and with Spark 3.5.8-amzn-0 from EMR 7.14)
+- Built against upstream Spark 3.5.1, Scala 2.12. Re-test on the precise Spark/Hadoop distribution
+  being deployed: this extension uses Spark implementation classes, not a stable cross-version API.
 - Java 17
-- Checkpoint directory on a filesystem with the characteristics above, or any local path
+- A checkpoint directory on the shared mount described above (local disk is sufficient for tests)
 
 ## Use it
 
@@ -55,14 +71,13 @@ Example with spark-submit, for your own application jar:
 
 ```
 spark-submit \
-  --jars idempotent-rename-checkpoint-0.1.0.jar \
+  --jars idempotent-rename-checkpoint-0.1.1-SNAPSHOT.jar \
   --conf spark.sql.streaming.checkpointFileManagerClass=com.example.idempotentfs.spark.IdempotentRenameCheckpointFileManager \
   --class com.yourcompany.YourStreamingApp your-streaming-app.jar
 ```
 
-On EMR, make the jar available to the driver and executors (for example copy it to
-`/usr/lib/spark/jars` with a bootstrap action, or pass it with `--jars` from S3), and set the same
-property in the Spark configuration.
+Scope this setting to the application under test. Make the same jar available to the driver and
+all executors; do not set a cluster-wide default for unrelated applications.
 
 ## Sample application
 
@@ -71,7 +86,7 @@ with the new manager, so you can see it working:
 
 ```
 spark-submit --class com.example.idempotentfs.spark.example.CheckpointDemo \
-  idempotent-rename-checkpoint-0.1.0.jar /mnt/shared/demo/checkpoint /mnt/shared/demo/output 300
+  idempotent-rename-checkpoint-0.1.1-SNAPSHOT.jar /mnt/shared/demo/checkpoint /mnt/shared/demo/output 300
 ```
 
 Arguments: checkpoint directory, output directory, and optionally a run time in seconds. Without
@@ -85,23 +100,23 @@ last committed batch.
 Requires Maven 3.8+ and JDK 17:
 
 ```
-mvn -B clean package          # runs the tests and builds target/idempotent-rename-checkpoint-0.1.0.jar
-mvn -B clean package -DskipTests
+mvn -B clean package          # runs the tests and builds target/idempotent-rename-checkpoint-0.1.1-SNAPSHOT.jar
 ```
 
-The jar includes the manager and the sample application. Spark is not bundled (it is `provided`).
+The main jar includes the manager and the sample application. A separate `-pilot.jar` contains
+the multi-client validation code; do **not** install it in production. Spark is not bundled.
 
 ## Tests
 
 `mvn test` runs the full suite against upstream Spark 3.5.1. It simulates lost RENAME replies in a Hadoop
-file system wrapper on local disk, and cover:
+file system wrapper on local disk, and covers:
 
 - each checkpoint file type with real streaming queries (metadata, offsets, commits, HDFS state
   delta/snapshot/schema, RocksDB zip and changelog, file sink and source logs), checking exact
   results after restarts and that no temp files remain;
 - a random soak across six query shapes and two file systems;
-- edge cases: a rename that really failed still fails, a file replaced by another writer is not
-  claimed, racing writers, lost delete replies, concurrent writes;
+- fault cases: rejected overwrites, failed checksum repair, ambiguous replies, competing writers,
+  lost delete replies, and the difference between an I/O error and a programming error;
 - the list of Spark code paths that write checkpoints (bytecode scan), which fails if a Spark
   upgrade adds a path the tests do not cover.
 
@@ -110,19 +125,44 @@ filesystem. Validate on your own mount (see below) before relying on it in produ
 
 ## Validating on your mount
 
-To check the fix on your own mount, run the sample application with the stock manager and with this
-one, and compare. A stock-manager run is expected to fail when replies are lost; this manager should
-not. Lost replies only occur when the connection is disrupted, so a test on a healthy mount proves
-nothing by itself.
+The [multi-client pilot](MULTI-CLIENT-PILOT.md) exercises contention, an interrupted writer,
+verified restart on another client, and rollback. It also has a local two-process rehearsal.
+
+1. Use a non-production mount, disposable checkpoint and sink, and a finite input with known
+   results. Run the same workload with the stock manager on a **separate** checkpoint as a control.
+2. With this manager, exercise lost replies in an approved test environment. Confirm a recovery
+   WARN, then stop and restart the query from its checkpoint. Compare the actual output, committed
+   offsets and, for stateful jobs, state/aggregates against the control. Merely staying up is not
+   an integrity check. Also measure batch latency: extra filesystem operations are not free.
+3. Test rollback: stop the query and wait for its writers to exit, remove the manager override
+   and jar, and resume with the stock manager. Verify the next committed batch and output.
+   Do not roll back over an unresolved checksum or reservation error; reconcile or restore a
+   known-good checkpoint and sink together first. Keep backups until the comparison passes.
+
+### If a checkpoint is reserved
+
+For a local mount the manager atomically creates one hidden sibling per destination,
+`.checkpoint-rename-<SHA-256 of the UTF-8 filename>.lock`. It holds this reservation through the
+data and checksum operations. Reserve the `.checkpoint-rename-` prefix for the manager. A
+competing close fails as *busy*, not as an already committed batch.
+A crash, a lost reservation reply, or a permissions error can leave a marker and stop progress for
+that filename. There is no timeout or automatic lock stealing. Stop **all** users of that checkpoint,
+confirm no write or filesystem request is still in flight, and inspect the named data and `.crc`
+against the last known-good batch. Back up the checkpoint before removing only a confirmed orphan
+marker. Never remove a marker by age, clean them up with a wildcard, or remove one while writers
+are live. If unsure of the data/CRC pair, restore a verified checkpoint rather than guessing.
 
 ## Limitations
 
 - Protects Structured Streaming checkpoints only. Not `RDD.checkpoint()`, DStreams, or batch output
   commits.
-- Relies on the inode of the temp file being readable on the mount (`unix:ino`). If it is not, the
-  manager behaves exactly like Spark's default manager.
-- Only the rename is made idempotent. Writes that fail for other reasons still fail the query.
-- Tested with Spark 3.5.x only.
+- A data file and its `.crc` are separate filesystem entries, not a transaction. A failure can
+  leave data, a stale checksum, or a private temp file on disk. **A failed close is not proof that
+  nothing changed.** Stop and inspect before resuming; do not delete the checksum to silence an error.
+- The destination reservation coordinates cooperating writers only. It is not a distributed
+  query lock, a fencing token, or an exactly-once guarantee for the sink.
+- Only ambiguous renames are recovered. Genuine failures, a backend that declines replacement,
+  or an identity that cannot be established may stop a query instead of losing a write silently.
 
 ## Files
 

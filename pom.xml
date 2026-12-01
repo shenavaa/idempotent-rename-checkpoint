@@ -6,7 +6,7 @@
 
   <groupId>com.example.idempotentfs</groupId>
   <artifactId>idempotent-rename-checkpoint</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1-SNAPSHOT</version>
   <packaging>jar</packaging>
   <name>idempotent-rename-checkpoint</name>
   <description>Structured Streaming CheckpointFileManager that tolerates lost replies to RENAME on a shared filesystem</description>
@@ -19,7 +19,7 @@
   </properties>
 
   <dependencies>
-    <!-- Provided by the cluster (Spark on EMR, or spark-submit with Spark installed). -->
+    <!-- spark-submit supplies Spark at runtime; the application jar does not bundle it. -->
     <dependency>
       <groupId>org.apache.spark</groupId>
       <artifactId>spark-sql_${scala.binary.version}</artifactId>
@@ -71,6 +71,21 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-jar-plugin</artifactId>
         <version>3.4.1</version>
+        <executions>
+          <!-- Do not ship the pilot's intentional process exit or fault FS in the runtime jar. -->
+          <execution>
+            <id>multi-client-pilot</id>
+            <goals><goal>test-jar</goal></goals>
+            <configuration>
+              <classifier>pilot</classifier>
+              <includes><include>com/example/idempotentfs/spark/pilot/**</include></includes>
+              <excludes><exclude>**/*Test*.class</exclude></excludes>
+              <archive><manifestEntries combine.self="override">
+                <Main-Class>com.example.idempotentfs.spark.pilot.MultiClientPilot</Main-Class>
+              </manifestEntries></archive>
+            </configuration>
+          </execution>
+        </executions>
         <configuration>
           <archive>
             <manifestEntries>

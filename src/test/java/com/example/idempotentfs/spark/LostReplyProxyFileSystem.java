@@ -4,13 +4,7 @@ import java.net.URI;
 
 import org.apache.hadoop.fs.FilterFileSystem;
 
-/**
- * "lostreplyproxy:///": a FilterFileSystem that is NOT a LocalFileSystem, wrapping
- * LostReplyFileSystem. Checks that the manager finds the local file system through an arbitrary
- * wrapper. (Hive's ProxyLocalFileSystem, which a plain local path resolves to with the EMR on EKS
- * image jars, is a LocalFileSystem subclass and is covered by
- * inodeIsReadableForPlainLocalCheckpointPath.)
- */
+/** A filter that is not itself a LocalFileSystem; the manager must find the local delegate. */
 public class LostReplyProxyFileSystem extends FilterFileSystem {
   public LostReplyProxyFileSystem() {
     super(new LostReplyFileSystem() {

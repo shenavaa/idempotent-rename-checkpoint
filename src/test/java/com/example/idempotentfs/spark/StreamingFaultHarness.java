@@ -141,7 +141,12 @@ final class StreamingFaultHarness implements AutoCloseable {
    * switched off, to see whether the checkpoint can still be resumed.
    */
   Outcome run(Shape shape, int restarts, java.util.function.IntConsumer beforeRun) throws Exception {
-    Outcome out = new Outcome();
+    return run(shape, restarts, beforeRun, new Outcome());
+  }
+
+  // A manager-switch test keeps the same expected state across independent Spark sessions.
+  Outcome run(Shape shape, int restarts, java.util.function.IntConsumer beforeRun, Outcome out)
+      throws Exception {
     SparkSession s = session(shape);
     File input = new File(root, "input");
     if (shape == Shape.FILE_SOURCE) {

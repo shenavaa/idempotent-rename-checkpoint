@@ -23,7 +23,7 @@ import com.example.idempotentfs.spark.IdempotentRenameCheckpointFileManager;
  *
  * <pre>
  *   spark-submit --class com.example.idempotentfs.spark.example.CheckpointDemo \
- *     idempotent-rename-checkpoint-0.1.0.jar /mnt/shared/demo/checkpoint /mnt/shared/demo/output [seconds]
+ *     idempotent-rename-checkpoint-0.1.1-SNAPSHOT.jar /mnt/shared/demo/checkpoint /mnt/shared/demo/output [seconds]
  * </pre>
  *
  * <p>Arguments: checkpoint directory, output directory, and optionally how many seconds to run

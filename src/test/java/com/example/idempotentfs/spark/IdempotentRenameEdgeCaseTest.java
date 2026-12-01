@@ -179,7 +179,9 @@ public class IdempotentRenameEdgeCaseTest {
     };
     write(fm, p, false, bytes("first!"));
     assertNotNull("the second writer must lose", second.get());
-    assertTrue("unexpected: " + second.get(), second.get().getClass().getName().contains("AlreadyExists"));
+    // The first close is still in progress. This is not evidence of a committed batch file.
+    assertTrue("unexpected: " + second.get(), second.get() instanceof IOException);
+    assertFalse(second.get() instanceof org.apache.hadoop.fs.FileAlreadyExistsException);
     LostReplyFileSystem.reset(false);
     assertArrayEquals(bytes("first!"), read(fm, p, 6));
   }
