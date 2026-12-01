@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.hadoop.conf.Configuration;
@@ -43,6 +44,7 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
 
   private static final AtomicLong RECOVERED = new AtomicLong();
   private static final AtomicLong RECOVERED_AFTER_REFRESH = new AtomicLong();
+  private static final AtomicBoolean INODE_FALLBACK_WARNED = new AtomicBoolean();
 
   /** How many of the recovered renames were only visible after refreshing the directory. */
   public static long recoveredAfterRefreshCount() {
@@ -106,7 +108,7 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
         raw.delete(dstCrc, false);
       }
     } catch (IOException | RuntimeException e) {
-      LOG.warn("Could not move the checksum file {} next to {}: {}", srcCrc, dstPath, e.toString());
+      LOG.warn("Could not move the checksum file {} next to {}", srcCrc, dstPath, e);
     }
   }
 
@@ -135,6 +137,9 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
       }
       return null;
     } catch (IOException | RuntimeException e) {
+      // Not applied as far as we can tell; the original rename error is rethrown by the caller.
+      LOG.warn("Could not confirm whether rename {} -> {} was applied; rethrowing the rename error",
+          srcPath, dstPath, e);
       return null;
     }
   }
@@ -146,12 +151,13 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
     try {
       Files.createFile(probe);
     } catch (IOException | RuntimeException e) {
-      LOG.debug("Could not create {}: {}", probe, e.toString());
+      LOG.warn("Could not create probe file {} in {}; the directory may not be visible to the client",
+          probe, dir, e);
     }
     try {
       Files.deleteIfExists(probe);
     } catch (IOException | RuntimeException e) {
-      LOG.debug("Could not delete {}: {}", probe, e.toString());
+      LOG.warn("Could not delete probe file {}; it is left behind in {}", probe, dir, e);
     }
   }
 
@@ -171,6 +177,14 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
       return ino == null ? null : ((Number) ino).longValue();
     } catch (IOException | RuntimeException e) {
       // RuntimeException also covers UnsupportedOperationException (no unix:ino on this platform).
+      // Falling back to default behaviour is valid, but it silently disables the fix, so say so
+      // once per JVM with the cause and at DEBUG afterwards.
+      if (INODE_FALLBACK_WARNED.compareAndSet(false, true)) {
+        LOG.warn("Cannot read inode of {}; lost-reply recovery is disabled and renames behave like the "
+            + "default checkpoint manager", path, e);
+      } else {
+        LOG.debug("Cannot read inode of {}: {}", path, e.toString());
+      }
       return null;
     }
   }
