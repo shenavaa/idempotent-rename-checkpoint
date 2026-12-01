@@ -93,7 +93,7 @@ The jar includes the manager and the sample application. Spark is not bundled (i
 
 ## Tests
 
-`mvn test` runs 53 tests against upstream Spark 3.5.1. They simulate lost RENAME replies in a Hadoop
+`mvn test` runs the full suite against upstream Spark 3.5.1. It simulates lost RENAME replies in a Hadoop
 file system wrapper on local disk, and cover:
 
 - each checkpoint file type with real streaming queries (metadata, offsets, commits, HDFS state

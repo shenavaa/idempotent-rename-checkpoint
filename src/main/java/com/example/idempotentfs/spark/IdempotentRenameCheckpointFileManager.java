@@ -2,6 +2,7 @@ package com.example.idempotentfs.spark;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Paths;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -75,7 +76,7 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
         RECOVERED.incrementAndGet();
         LOG.warn("Rename {} -> {} reported '{}' but the source is gone and the destination has the "
             + "source's inode ({}, seen {}); treating the rename as successful (lost-reply replay).",
-            srcPath, dstPath, t, srcInode, seen);
+            srcPath, dstPath, t.toString(), srcInode, seen, t);
         return;
       }
       sneakyThrow(t);
@@ -175,6 +176,10 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
     try {
       Object ino = Files.getAttribute(Paths.get(path.toUri().getPath()), "unix:ino");
       return ino == null ? null : ((Number) ino).longValue();
+    } catch (NoSuchFileException e) {
+      // A missing file says nothing about whether inode numbers can be read, so it is not reported.
+      LOG.debug("No file to read the inode of: {}", path);
+      return null;
     } catch (IOException | RuntimeException e) {
       // RuntimeException also covers UnsupportedOperationException (no unix:ino on this platform).
       // Falling back to default behaviour is valid, but it silently disables the fix, so say so

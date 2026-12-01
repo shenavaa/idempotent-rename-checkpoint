@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeFalse;
 
 import java.io.File;
 import java.io.IOException;
@@ -14,6 +15,8 @@ import java.util.List;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
+import org.apache.spark.sql.execution.streaming.CheckpointFileManager;
+import org.apache.spark.sql.execution.streaming.FileSystemBasedCheckpointFileManager;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.LoggerContext;
@@ -40,6 +43,14 @@ public class RescuedErrorLoggingTest {
   @Before
   public void setUp() throws IOException {
     dir = Files.createTempDirectory(Paths.get("target").toAbsolutePath(), "ckpt-logging").toFile();
+    // Spark starts its logging on first use and reconfigures Log4j at that point, which drops any
+    // appender attached before. A plain atomic write (which logs) makes that happen first.
+    Path warm = new Path(new File(dir, "warm-up").getAbsolutePath());
+    CheckpointFileManager stock = new FileSystemBasedCheckpointFileManager(warm, new Configuration());
+    org.apache.spark.sql.execution.streaming.CheckpointFileManager.CancellableFSDataOutputStream out =
+        stock.createAtomic(warm, false);
+    out.write(1);
+    out.close();
     appender = new CaptureAppender(events);
     appender.start();
     Configurator.setLevel(LOGGER, Level.DEBUG);
@@ -64,6 +75,8 @@ public class RescuedErrorLoggingTest {
     assertTrue(readOnly.mkdir());
     assertTrue(readOnly.setWritable(false));
     try {
+      // As root, write permission is not enforced and the probe would succeed: nothing to log.
+      assumeFalse(readOnly.canWrite());
       IdempotentRenameCheckpointFileManager fm = newManager();
       fm.refreshDirectory(new Path(readOnly.getAbsolutePath()), "target-name");
     } finally {
@@ -74,11 +87,14 @@ public class RescuedErrorLoggingTest {
     assertNotNull("stack trace must be attached", e.getThrown());
   }
 
-  /** The inode cannot be read on a path that does not exist: falls back, and says so at WARN. */
+  /** The inode cannot be read below a regular file (ENOTDIR): falls back, and says so at WARN. */
   @Test
   public void unreadableInodeIsLoggedOnceAsWarnWithCause() throws Exception {
     IdempotentRenameCheckpointFileManager fm = newManager();
-    Path missing = new Path(new File(dir, "no-such-file").getAbsolutePath());
+    // A path below a regular file fails with ENOTDIR: an unreadable inode, not a missing file.
+    File plain = new File(dir, "plain-file");
+    assertTrue(plain.createNewFile());
+    Path missing = new Path(new File(plain, "child").getAbsolutePath());
     assertEquals(null, fm.inodeOf(missing));
     LogEvent first = find("Cannot read inode of");
     assertEquals(Level.WARN, first.getLevel());
@@ -91,6 +107,38 @@ public class RescuedErrorLoggingTest {
       assertFalse("second failure must not repeat at WARN", e.getLevel() == Level.WARN
           && e.getMessage().getFormattedMessage().startsWith("Cannot read inode of"));
     }
+  }
+
+  /** A missing file is what a failed rename looks like: it must not be reported as an inode fallback. */
+  @Test
+  public void missingFileIsNotReportedAsInodeFallback() throws Exception {
+    IdempotentRenameCheckpointFileManager fm = newManager();
+    assertEquals(null, fm.inodeOf(new Path(new File(dir, "no-such-file").getAbsolutePath())));
+    for (LogEvent e : events) {
+      assertFalse("missing file must not be reported as an inode fallback",
+          e.getMessage().getFormattedMessage().startsWith("Cannot read inode of"));
+    }
+  }
+
+  /** A recovered lost reply is logged at WARN, with the stack trace of the rename failure. */
+  @Test
+  public void recoveredRenameIsLoggedAsWarnWithStackTrace() throws Exception {
+    Configuration conf = new Configuration();
+    conf.set("fs.lostreply.impl", LostReplyFileSystem.class.getName());
+    Path path = new Path("lostreply://" + new File(dir, "offsets-0").getAbsolutePath());
+    IdempotentRenameCheckpointFileManager fm = new IdempotentRenameCheckpointFileManager(path, conf);
+    LostReplyFileSystem.reset(true);
+    try {
+      org.apache.spark.sql.execution.streaming.CheckpointFileManager.CancellableFSDataOutputStream out =
+          fm.createAtomic(path, false);
+      out.write("batch-0".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      out.close();
+    } finally {
+      LostReplyFileSystem.reset(false);
+    }
+    LogEvent e = find("Rename ");
+    assertEquals(Level.WARN, e.getLevel());
+    assertNotNull("stack trace must be attached", e.getThrown());
   }
 
   private IdempotentRenameCheckpointFileManager newManager() {

@@ -2,6 +2,7 @@ package com.example.idempotentfs.spark.example;
 
 import java.util.concurrent.TimeUnit;
 
+import org.apache.spark.SparkConf;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
@@ -12,8 +13,8 @@ import org.apache.spark.sql.streaming.Trigger;
 import com.example.idempotentfs.spark.IdempotentRenameCheckpointFileManager;
 
 /**
- * Sample application: a Structured Streaming query with a stateful count, whose checkpoint and
- * output live on a directory of an shared filesystem (or any local path).
+ * Sample application: a stateless Structured Streaming query (rate source to Parquet), whose
+ * checkpoint and output live on a directory of a shared filesystem (or any local path).
  *
  * <p>It sets {@code spark.sql.streaming.checkpointFileManagerClass} to
  * {@link IdempotentRenameCheckpointFileManager}, so the checkpoint tolerates lost RENAME replies.
@@ -44,10 +45,12 @@ public final class CheckpointDemo {
     String outputDir = args[1];
     Long seconds = args.length == 3 ? Long.valueOf(args[2]) : null;
 
-    SparkSession spark = SparkSession.builder()
-        .appName("checkpoint-demo")
-        .config(MANAGER_CONF, IdempotentRenameCheckpointFileManager.class.getName())
-        .getOrCreate();
+    // A --conf given on the spark-submit command line wins; otherwise use the idempotent manager.
+    SparkConf conf = new SparkConf().setAppName("checkpoint-demo");
+    if (!conf.contains(MANAGER_CONF)) {
+      conf.set(MANAGER_CONF, IdempotentRenameCheckpointFileManager.class.getName());
+    }
+    SparkSession spark = SparkSession.builder().config(conf).getOrCreate();
     System.out.println("checkpoint file manager: " + spark.conf().get(MANAGER_CONF));
 
     // Stateless on purpose: an append-mode aggregation needs a watermark, and the point of the
