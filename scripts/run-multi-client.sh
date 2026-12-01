@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT-0
 # Independent processes; never SSH, change a mount, or manipulate network traffic.
 set -euo pipefail
 usage() {

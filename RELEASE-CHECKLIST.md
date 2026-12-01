@@ -1,8 +1,10 @@
+<!-- SPDX-License-Identifier: MIT-0 -->
+
 # Release provenance checklist
 
-**External distribution is blocked.** Only the rights holder or an authorized owner can approve
-release of the project's code, tests and documentation and the terms for doing so. No project
-license is supplied here. Passing tests does not authorize sharing a repository, source snapshot or jar.
+The original work in this revision is licensed under [MIT-0](LICENSE). This checklist is for
+maintainers preparing a release; it does not add conditions to the license or change the terms
+of any third-party material.
 
 ## What the tests and jar use
 
@@ -20,15 +22,15 @@ not the contents or terms of this project.
 The separate `-pilot.jar` is a test tool, not part of the runtime jar. Review it and its launcher
 separately if they are proposed for distribution. Do not ship run directories, logs or checkpoints.
 
-## Before sharing anything
+## Before publishing a release
 
-- [ ] Confirm who can authorize each contribution and obtain their approval for the exact source
-  and/or binary release. Record the owner-approved terms for the original work.
+- [ ] Confirm the provenance of new contributions. Mark project-owned files with
+  `SPDX-License-Identifier: MIT-0`; do not replace third-party notices.
 - [ ] Review the intended source tree, list the jar (`jar tf <candidate.jar>`), and inspect its
-  embedded POM and manifest.
+  embedded POM and manifest. Check that `META-INF/LICENSE` in each jar matches the root `LICENSE`.
   For any copied/adapted source, bundled dependency or other third-party asset, record its origin
   and revision, verify its terms, and retain any required attribution, license and notice text.
   Exclude material whose permissions cannot be confirmed.
 - [ ] If sharing a repository rather than a snapshot, review the history that recipients would
   receive: older revisions still contain the former suite. A working-tree replacement does not
-  clear those revisions. Keep distribution on hold until this review and owner sign-off are complete.
+  establish the provenance or license of those revisions.

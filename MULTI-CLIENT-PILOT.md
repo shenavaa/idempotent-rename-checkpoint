@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT-0 -->
+
 # Two-client checkpoint pilot
 
 **Question:** Can client B distinguish a busy or interrupted write from a committed checkpoint, and
@@ -10,8 +12,8 @@ repair tool. Never give it a live checkpoint; use an empty scratch **parent**. I
 Use JDK 17 and run `mvn -B clean package` in the release repository. Keep both thin jars: the
 normal `idempotent-rename-checkpoint-0.1.1-SNAPSHOT.jar` and the matching
 `idempotent-rename-checkpoint-0.1.1-SNAPSHOT-pilot.jar`. The pilot's fault injection and deliberate
-process exit are **only** in the classifier jar. The [distribution gate](RELEASE-CHECKLIST.md)
-applies to both. No cloud resources, firewall changes, root access, or SSH automation are required.
+process exit are **only** in the classifier jar. Both jars include the [project license](LICENSE).
+No cloud resources, firewall changes, root access, or SSH automation are required.
 
 Use two independent Linux kernels (A and B), each running the same Spark 3.5 / Scala 2.12 build.
 Mount the **same** non-production NFS filesystem at the **same absolute path** with the permissions

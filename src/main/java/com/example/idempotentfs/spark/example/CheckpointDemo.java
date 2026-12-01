@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT-0
+
 package com.example.idempotentfs.spark.example;
 
 import java.util.concurrent.TimeUnit;

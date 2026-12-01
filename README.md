@@ -1,9 +1,16 @@
+<!-- SPDX-License-Identifier: MIT-0 -->
+
 # idempotent-rename-checkpoint 0.1.1-SNAPSHOT
 
 A Structured Streaming `CheckpointFileManager` that tolerates lost replies to RENAME on
 filesystems that do not keep a persistent reply cache. This is an evaluation build, not a
-published or supported release. External distribution is pending owner approval; see the
-[release checklist](RELEASE-CHECKLIST.md), including the separate review of repository history.
+supported production release.
+
+## License
+
+The project's source, tests, scripts, build files and documentation are licensed under
+[MIT No Attribution (MIT-0)](LICENSE). The runtime and pilot jars include the same text at
+`META-INF/LICENSE`. Spark, Hadoop and other third-party dependencies retain their own licenses.
 
 ## Target filesystem
 

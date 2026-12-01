@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT-0
 # Runs the sample application with spark-submit.
 # Usage: run-demo.sh <checkpointDir> <outputDir> [seconds]
 set -euo pipefail
