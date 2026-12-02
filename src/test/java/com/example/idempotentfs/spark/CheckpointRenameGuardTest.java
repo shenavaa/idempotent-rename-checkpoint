@@ -180,17 +180,49 @@ public class CheckpointRenameGuardTest {
     assertFalse(Files.exists(dst.getParent()));
   }
 
-  /** Loses replies the way the target filesystems do: the call is applied, then reported failed. */
+  /** A writer killed between creating its claim and linking it must not block the destination. */
+  @Test
+  public void aStrayClaimFromAKilledWriterDoesNotBlockLaterWriters() throws Exception {
+    Path stray = temp.getRoot().toPath()
+        .resolve(".checkpoint-rename-deadbeef.11111111-2222-3333-4444-555555555555.claim");
+    Files.createFile(stray);
+    try (CheckpointRenameGuard guard = CheckpointRenameGuard.acquire(dest())) {
+      assertTrue("the reservation must still be obtainable", Files.isRegularFile(marker()));
+    }
+    assertFalse("a released reservation must not survive", Files.exists(marker()));
+    assertEquals("only the stray claim may remain", List.of(stray.getFileName().toString()), claims());
+    try (CheckpointRenameGuard again = CheckpointRenameGuard.acquire(dest())) {
+      assertTrue("the destination must stay reusable", Files.isRegularFile(marker()));
+    }
+  }
+
+  /** An unrelated writer's live claim must never be mistaken for ours when the link fails. */
+  @Test
+  public void aForeignClaimWithADifferentInodeIsNotAcceptedAsOurReservation() throws Exception {
+    LosingMount mount = new LosingMount();
+    mount.refuseLink = true;
+    Files.createFile(marker()); // some other entry already occupies the shared name
+    IOException error = assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest(), mount));
+    assertTrue("must not claim ownership of a foreign inode: " + error,
+        error.getMessage().contains("Cannot establish checkpoint reservation"));
+    assertEquals("a refused acquire must not leave a claim behind", 0, claims().size());
+  }
+
+
   private static final class LosingMount extends CheckpointRenameGuard.Mount {
     private boolean loseLinkReply;
     private boolean loseUnlinkReply;
     private boolean refuseUnlink;
+    private boolean refuseLink;
     private boolean hideInodes;
     private int lostLinkReplies;
     private int lostUnlinkReplies;
 
     @Override
     void createLink(Path link, Path existing) throws IOException {
+      if (refuseLink) {
+        throw new IOException("simulated link failure that did not take effect");
+      }
       super.createLink(link, existing);
       if (loseLinkReply) {
         loseLinkReply = false;
