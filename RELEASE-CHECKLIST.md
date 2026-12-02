@@ -26,6 +26,8 @@ separately if they are proposed for distribution. Do not ship run directories, l
 
 - [ ] Confirm the provenance of new contributions. Mark project-owned files with
   `SPDX-License-Identifier: MIT-0`; do not replace third-party notices.
+- [ ] Check the exact Maven version on `main` and review **both** the runtime and pilot jars.
+  Use the workflow's `verify` mode to inspect the bundle before selecting `publish`.
 - [ ] Review the intended source tree, list the jar (`jar tf <candidate.jar>`), and inspect its
   embedded POM and manifest. Check that `META-INF/LICENSE` in each jar matches the root `LICENSE`.
   For any copied/adapted source, bundled dependency or other third-party asset, record its origin

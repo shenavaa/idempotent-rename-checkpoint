@@ -113,6 +113,32 @@ mvn -B clean package          # runs the tests and builds target/idempotent-rena
 The main jar includes the manager and the sample application. A separate `-pilot.jar` contains
 the multi-client validation code; do **not** install it in production. Spark is not bundled.
 
+### Publish to GitHub Packages (Maven)
+
+Open **Actions → Publish Maven package → Run workflow**, select **main**, and choose a mode:
+
+- **`verify`** (default): run all tests, check the two JARs and their license, and save the JARs,
+  POM and checksums as a short-lived Actions artifact. Nothing is sent to the Maven registry.
+- **`publish`**: after the same checks, deploy those exact JARs and POM to
+  `https://maven.pkg.github.com/shenavaa/idempotent-rename-checkpoint`. Only `main` can publish;
+  pushes and pull requests do not trigger this workflow. Complete the [release checklist](RELEASE-CHECKLIST.md) first.
+
+The version is the literal project version in `pom.xml`: currently **`0.1.1-SNAPSHOT`**. For a
+numbered release, first commit an unused non-snapshot version on `main` and update matching
+examples/launchers. Run the workflow once for that release version. You can also start it with:
+
+```sh
+gh workflow run publish-maven.yml --repo shenavaa/idempotent-rename-checkpoint --ref main -f mode=publish
+```
+
+Publishing requires repository write access and Actions policies that allow `packages: write`.
+The workflow uses GitHub's built-in `GITHUB_TOKEN`; do not add a personal token to the project.
+After a successful publish, look under the repository's **Packages**. The Maven coordinate is
+`com.example.idempotentfs:idempotent-rename-checkpoint:0.1.1-SNAPSHOT`; omit the classifier
+for the runtime JAR, or use `pilot` for the validation JAR. To consume from Maven, add the above
+repository URL, enable snapshots for `-SNAPSHOT` versions, and [configure read credentials](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-apache-maven-registry)
+(`read:packages` on a classic token for a local client, even for a public Maven package).
+
 ## Tests
 
 `mvn test` runs the full suite against upstream Spark 3.5.1. It simulates lost RENAME replies in a Hadoop
