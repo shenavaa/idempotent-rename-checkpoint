@@ -8,6 +8,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.List;
 import java.util.Properties;
 
 /** One role in a bounded, multi-process experiment. Normally launched by scripts/run-multi-client.sh. */
@@ -70,11 +71,18 @@ public final class MultiClientPilot {
           r.claim(stage, "orphan-verified", "crash-exited", "seed-done", "peer-done");
           PilotStream.verifyBeforeRemoval(r); // read-only, repeat immediately before unlink
           Path marker = PilotStream.orphanMarker(r);
-          if (!marker.startsWith(r.root) || !marker.getParent().toRealPath().equals(marker.getParent())
-              || !Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS) || Files.size(marker) != 0) {
-            throw new IOException("Unexpected orphan entry; leave untouched: " + marker);
+          Path claim = PilotStream.orphanClaim(r);
+          // The reservation is a hard link, so the interrupted owner leaves the shared marker and
+          // its private claim. Remove the marker first: while it exists the claim is the evidence
+          // that identifies its owner.
+          for (Path entry : claim.equals(marker) ? List.of(marker) : List.of(marker, claim)) {
+            if (!entry.startsWith(r.root) || !entry.getParent().toRealPath().equals(entry.getParent())
+                || !Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS) || Files.size(entry) != 0) {
+              throw new IOException("Unexpected orphan entry; leave untouched: " + entry);
+            }
           }
           Files.delete(marker); // one specific disposable-run marker, once, after explicit confirmation
+          if (!claim.equals(marker)) Files.delete(claim);
           r.signal("reconciled");
         }
         case "resume" -> {

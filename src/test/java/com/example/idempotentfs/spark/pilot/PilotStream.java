@@ -267,6 +267,23 @@ public final class PilotStream {
     return (long) Files.getAttribute(p, "unix:ino", NOFOLLOW_LINKS);
   }
 
+  /**
+   * The interrupted owner's private claim, found by the inode the reservation link resolves to.
+   * Returns the marker itself when no sibling claim is present, so callers can compare paths.
+   */
+  static Path orphanClaim(PilotRun r) throws IOException {
+    Path marker = orphanMarker(r);
+    if (!Files.exists(marker, NOFOLLOW_LINKS)) return marker;
+    long inode = (long) Files.getAttribute(marker, "unix:ino", NOFOLLOW_LINKS);
+    try (var siblings = Files.list(marker.getParent())) {
+      for (Path p : siblings.toList()) {
+        if (!p.getFileName().toString().endsWith(".claim") || Files.isSymbolicLink(p)) continue;
+        if (inode == (long) Files.getAttribute(p, "unix:ino", NOFOLLOW_LINKS)) return p;
+      }
+    }
+    return marker;
+  }
+
   // Record seed identity and a fingerprint of the verified batch-0 files outside the checkpoint.
   // Subsequent clients recompute it. CRC verification alone would not detect a different, valid pair.
   private record Baseline(UUID queryId, String sha256) {
@@ -289,7 +306,10 @@ public final class PilotStream {
       for (Path p : paths.toList()) {
         require(!Files.isSymbolicLink(p), "Unexpected symlink: " + p);
         if (p.getFileName().toString().startsWith(".checkpoint-rename-")) {
-          require(reserved && p.equals(orphanMarker(r)), "Unexpected reservation: " + p);
+          // A reservation is a hard link to the owner's private claim, so an interrupted writer
+          // leaves both names behind. Either is expected here; nothing else is.
+          require(reserved && (p.equals(orphanMarker(r)) || p.equals(orphanClaim(r))),
+              "Unexpected reservation: " + p);
         }
       }
     }

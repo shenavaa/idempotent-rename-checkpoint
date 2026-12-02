@@ -50,7 +50,8 @@ the Spark distribution's full jar classpath (e.g. `"$SPARK_HOME/jars/*"`) to use
    before publishing the offset. The launcher requires both that exit code and the phase signal.
    Only after it returns successfully, run `"$PILOT" inspect "$RUN"` on B. A pass at this stage
    means B found the intended orphan and could **not** publish over it. It does not mean recovery
-   is complete. The marker is deliberately left in place.
+   is complete. The reservation is deliberately left in place: both the `.lock` marker and the
+   halted owner's `.claim` file that shares its inode.
 
 4. **Manual checkpoint.** Wait for A and B's previous commands to exit. Verify no other process,
    query, maintenance job or filesystem request can still write this run. Back up its checkpoint
@@ -60,7 +61,8 @@ the Spark distribution's full jar classpath (e.g. `"$SPARK_HOME/jars/*"`) to use
 
 5. **B: reconcile and resume; A: roll back.** Only after the previous step and only for this pilot,
    use the UUID from `inspect`. Reconciliation rechecks the saved state and deletes one specific
-   empty reservation. It does not delete data, CRCs, or other writers' private files.
+   empty reservation (the `.lock` marker and the claim sharing its inode). It does not delete data,
+   CRCs, or other writers' private files.
 
    ```sh
    # On B, set RUN_UUID to the value printed by inspect:

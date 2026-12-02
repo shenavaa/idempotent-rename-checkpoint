@@ -38,6 +38,21 @@ Spark writes each checkpoint file (offsets, commits, metadata, state store files
 logs) as "write a temp file, then rename it into place". On a filesystem with the first
 characteristic above, a lost reply fails the micro-batch, and the query stops.
 
+Lost replies are not specific to RENAME; what differs is whether the retransmission can still
+succeed. A reply may be lost for any call, so what matters is what the retry then sees:
+
+| Call | Retransmission after the server applied it | Breaks a query |
+|---|---|---|
+| `RENAME` | source is gone: ENOENT | **yes**, reported as a failed write |
+| `LINK` (reservation) | name is taken: EEXIST | **yes**, looks like another writer |
+| `UNLINK` (release, cleanup) | name is gone: ENOENT | no, absence is the intended result |
+| `CREATE`/`WRITE` of a temp file | writer-private UUID name, safe to redo | no |
+| `LOOKUP`, `GETATTR`, `READ`, `MKDIR` | same answer, or "already exists" | no |
+
+So this library confirms the two calls whose retry cannot distinguish success from failure. Both
+are made confirmable by inode identity rather than by retrying them. Spark's own checkpoint
+deletes already tolerate a missing file, so a lost UNLINK reply needs no special handling.
+
 ## What this library does
 
 The manager uses Hadoop's `FileSystem` API. Spark normally prefers its `FileContext` manager;
@@ -149,7 +164,8 @@ file system wrapper on local disk, and covers:
   results after restarts and that no temp files remain;
 - a random soak across six query shapes and two file systems;
 - fault cases: rejected overwrites, failed checksum repair, ambiguous replies, competing writers,
-  lost delete replies, and the difference between an I/O error and a programming error;
+  lost delete replies, lost reservation LINK/UNLINK replies, and the difference between an I/O
+  error and a programming error;
 - the list of Spark code paths that write checkpoints (bytecode scan), which fails if a Spark
   upgrade adds a path the tests do not cover.
 
@@ -174,16 +190,25 @@ verified restart on another client, and rollback. It also has a local two-proces
 
 ### If a checkpoint is reserved
 
-For a local mount the manager atomically creates one hidden sibling per destination,
+For a local mount the manager reserves each destination with one hidden sibling,
 `.checkpoint-rename-<SHA-256 of the UTF-8 filename>.lock`. It holds this reservation through the
 data and checksum operations. Reserve the `.checkpoint-rename-` prefix for the manager. A
 competing close fails as *busy*, not as an already committed batch.
-A crash, a lost reservation reply, or a permissions error can leave a marker and stop progress for
-that filename. There is no timeout or automatic lock stealing. Stop **all** users of that checkpoint,
+
+The reservation is a **hard link** to the writer's own `.checkpoint-rename-<hash>.<uuid>.claim`
+file, not an empty marker, because LINK and UNLINK lose their replies exactly as RENAME does. The
+link makes the reservation carry the claim's inode, so a writer can tell its own unacknowledged
+LINK (continue as owner) from another writer's live reservation (busy), and can confirm a release
+whose UNLINK reply was lost instead of reporting a write that already succeeded as failed. Both
+names belong to one reservation; treat them as a pair.
+
+A crash, or a permissions error, can still leave a marker and stop progress for that filename.
+There is no timeout and no automatic lock stealing. Stop **all** users of that checkpoint,
 confirm no write or filesystem request is still in flight, and inspect the named data and `.crc`
-against the last known-good batch. Back up the checkpoint before removing only a confirmed orphan
-marker. Never remove a marker by age, clean them up with a wildcard, or remove one while writers
-are live. If unsure of the data/CRC pair, restore a verified checkpoint rather than guessing.
+against the last known-good batch. The `.claim` sibling sharing the marker's inode identifies the
+owner. Back up the checkpoint before removing only a confirmed orphan pair. Never remove a marker
+by age, clean them up with a wildcard, or remove one while writers are live. If unsure of the
+data/CRC pair, restore a verified checkpoint rather than guessing.
 
 ## Limitations
 

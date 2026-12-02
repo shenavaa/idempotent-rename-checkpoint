@@ -14,10 +14,12 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.stream.Collectors;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileAlreadyExistsException;
@@ -78,14 +80,94 @@ public class CheckpointRenameGuardTest {
   }
 
   @Test
-  public void anUnconfirmedReleaseIsReportedAndNeverRetried() throws Exception {
+  public void anExternallyRemovedMarkerIsConfirmedAsReleasedNotReportedAsAFailedWrite() throws Exception {
     CheckpointRenameGuard first = CheckpointRenameGuard.acquire(dest());
     Files.delete(marker()); // Model the name already absent when first.close() tries to unlink it.
-    IOException error = assertThrows(IOException.class, first::close);
-    assertTrue(error.getCause() instanceof NoSuchFileException);
+    first.close(); // The name is free, so the write must not be reported as failed.
+    assertEquals("the private claim must not be left behind", 0, claims().size());
     try (CheckpointRenameGuard next = CheckpointRenameGuard.acquire(dest())) {
       first.close(); // Retrying the unlink here would silently break next's ownership.
       assertBusy(assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest())));
+    }
+  }
+
+  /** A lost LINK reply answers EEXIST although this writer already owns the reservation. */
+  @Test
+  public void aLostLinkReplyIsRecognizedAsThisWritersOwnReservation() throws Exception {
+    LosingMount mount = new LosingMount();
+    mount.loseLinkReply = true;
+    try (CheckpointRenameGuard guard = CheckpointRenameGuard.acquire(dest(), mount)) {
+      assertEquals(1, mount.lostLinkReplies);
+      assertTrue("the reservation must be held", Files.isRegularFile(marker()));
+      assertBusy(assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest())));
+    }
+    assertFalse("a confirmed owner must still release its marker", Files.exists(marker()));
+    assertEquals(0, claims().size());
+  }
+
+  /** A lost UNLINK reply answers ENOENT although the reservation was actually released. */
+  @Test
+  public void aLostUnlinkReplyOnReleaseIsConfirmedInsteadOfFailingTheWrite() throws Exception {
+    LosingMount mount = new LosingMount();
+    CheckpointRenameGuard guard = CheckpointRenameGuard.acquire(dest(), mount);
+    mount.loseUnlinkReply = true;
+    guard.close(); // The data was already published; this must not turn into a write failure.
+    assertEquals(1, mount.lostUnlinkReplies);
+    assertFalse(Files.exists(marker()));
+    assertEquals(0, claims().size());
+    try (CheckpointRenameGuard next = CheckpointRenameGuard.acquire(dest())) {
+      assertTrue("the freed name must be reusable", Files.isRegularFile(marker()));
+    }
+  }
+
+  /** Both faults at once: the acquire and the release of one reservation each lose their reply. */
+  @Test
+  public void aReservationSurvivesLosingBothItsLinkAndUnlinkReplies() throws Exception {
+    LosingMount mount = new LosingMount();
+    mount.loseLinkReply = true;
+    mount.loseUnlinkReply = true;
+    CheckpointRenameGuard guard = CheckpointRenameGuard.acquire(dest(), mount);
+    guard.close();
+    assertEquals(1, mount.lostLinkReplies);
+    assertEquals(1, mount.lostUnlinkReplies);
+    assertFalse(Files.exists(marker()));
+    assertEquals(0, claims().size());
+  }
+
+  /** Recovery needs evidence: with no readable inode an ambiguous release must still fail. */
+  @Test
+  public void withoutInodeEvidenceAnAmbiguousReleaseIsStillReported() throws Exception {
+    LosingMount mount = new LosingMount();
+    mount.hideInodes = true;
+    CheckpointRenameGuard guard = CheckpointRenameGuard.acquire(dest(), mount);
+    mount.loseUnlinkReply = true;
+    IOException error = assertThrows(IOException.class, guard::close);
+    assertTrue("must not claim a confirmed release: " + error,
+        error.getMessage().contains("Cannot confirm release"));
+  }
+
+  /** A marker that still resolves to this writer's own claim was not released. */
+  @Test
+  public void aFailedReleaseThatLeavesOurOwnClaimLinkedIsReported() throws Exception {
+    LosingMount mount = new LosingMount();
+    mount.refuseUnlink = true;
+    CheckpointRenameGuard guard = CheckpointRenameGuard.acquire(dest(), mount);
+    IOException error = assertThrows(IOException.class, guard::close);
+    assertTrue("must report the marker as still held: " + error,
+        error.getMessage().contains("still held by this writer's claim"));
+    assertTrue(Files.isRegularFile(marker()));
+  }
+
+  /** Another writer's live reservation must never be mistaken for a lost reply of our own. */
+  @Test
+  public void anotherWritersClaimIsBusyNotAConfirmedReservation() throws Exception {
+    try (CheckpointRenameGuard other = CheckpointRenameGuard.acquire(dest())) {
+      LosingMount mount = new LosingMount();
+      IOException error = assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest(), mount));
+      assertBusy(error);
+      assertTrue("must name the competing claim: " + error,
+          error.getMessage().contains("another writer's claim"));
+      assertEquals("a refused acquire must not leave a claim behind", 1, claims().size());
     }
   }
 
@@ -96,6 +178,52 @@ public class CheckpointRenameGuardTest {
     assertTrue("cause must identify the actual I/O failure",
         error.getCause() instanceof NoSuchFileException);
     assertFalse(Files.exists(dst.getParent()));
+  }
+
+  /** Loses replies the way the target filesystems do: the call is applied, then reported failed. */
+  private static final class LosingMount extends CheckpointRenameGuard.Mount {
+    private boolean loseLinkReply;
+    private boolean loseUnlinkReply;
+    private boolean refuseUnlink;
+    private boolean hideInodes;
+    private int lostLinkReplies;
+    private int lostUnlinkReplies;
+
+    @Override
+    void createLink(Path link, Path existing) throws IOException {
+      super.createLink(link, existing);
+      if (loseLinkReply) {
+        loseLinkReply = false;
+        lostLinkReplies++;
+        // What the retransmission sees once the server has already created the link.
+        throw new java.nio.file.FileAlreadyExistsException(link.toString());
+      }
+    }
+
+    @Override
+    void delete(Path file) throws IOException {
+      if (refuseUnlink && file.getFileName().toString().endsWith(".lock")) {
+        throw new IOException("simulated unlink failure that did not take effect");
+      }
+      super.delete(file);
+      if (loseUnlinkReply && file.getFileName().toString().endsWith(".lock")) {
+        loseUnlinkReply = false;
+        lostUnlinkReplies++;
+        throw new NoSuchFileException(file.toString());
+      }
+    }
+
+    @Override
+    Long inodeOf(Path file) {
+      return hideInodes ? null : super.inodeOf(file);
+    }
+  }
+
+  private List<String> claims() throws IOException {
+    try (var entries = Files.list(temp.getRoot().toPath())) {
+      return entries.map(p -> p.getFileName().toString())
+          .filter(n -> n.endsWith(".claim")).sorted().collect(Collectors.toList());
+    }
   }
 
   /** Only the first manager uses the gate; even a broken reservation can't deadlock both closes. */
