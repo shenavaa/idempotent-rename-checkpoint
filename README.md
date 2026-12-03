@@ -210,6 +210,58 @@ owner. Back up the checkpoint before removing only a confirmed orphan pair. Neve
 by age, clean them up with a wildcard, or remove one while writers are live. If unsure of the
 data/CRC pair, restore a verified checkpoint rather than guessing.
 
+## Benchmark: EFS vs S3, and this manager's overhead
+
+Measured on 2026-12-03 with `scripts/ss_checkpoint_bench.py` on EMR on EKS, release
+`emr-7.14.0` (Spark 3.5.8-amzn-0), in us-east-1. Each job ran 8 concurrent Structured Streaming
+queries (`rate-micro-batch`, 20 rows per batch, to the `noop` sink) for 600 s with the default
+trigger, so one micro-batch starts as soon as the previous one commits and the batch rate is
+bounded by checkpoint I/O. The stateful variant adds `groupBy().count()`, which also checkpoints an
+HDFS-backed state store. One driver (2 cores, 3 GiB) and one executor (2 cores, 2 GiB) per job,
+all in one availability zone. EFS: Regional, General Purpose, Elastic throughput, NFS 4.1
+(`hard,noresvport,rsize=wsize=1 MiB`), mounted as a `ReadWriteMany` persistent volume. S3: `s3a://`
+with EMR's default Hadoop S3A client. Numbers are Spark's own `durationMs` from
+`StreamingQueryProgress`; "commit" is `walCommit + commitOffsets`, the two atomic checkpoint writes
+per batch. Two runs per cell where two values are shown.
+
+| Checkpoint location, manager | Stateless commit p50 (ms) | Stateless batches/s per query | Stateful commit p50 (ms) | Stateful batch p50 (ms) |
+|---|---|---|---|---|
+| S3, Spark default (`FileContextBased…`) | 950 / 970 | 1.03 / 1.01 | 989 / 975 | 3623 / 3550 |
+| EFS, Spark default (`FileContextBased…`) | 182 | 5.11 | 150 | 725 |
+| EFS, Spark `FileSystemBased…` | 101 / 98 | 9.01 / 9.08 | 96 / 93 | 498 / 485 |
+| EFS, **this manager** | 143 / 131 | 6.51 / 7.07 | 137 / 126 | 668 / 616 |
+
+- EFS commits a batch roughly 7 to 9 times faster than S3 (about 100 ms against about 960 ms). With
+  state, S3 is slower again because the state store commit is also a remote object write.
+- This manager's overhead on EFS is 30 to 40 ms per micro-batch over Spark's `FileSystemBased`
+  manager (the closest stock equivalent), about 15 to 20 ms per published file: the extra claim
+  file, hard link, inode checks and unlink. It is still faster than Spark's default
+  `FileContextBased` manager on the same mount. On a job with a trigger interval of seconds this is
+  a few percent; on a job that is already commit-bound it is a 20 to 30 % lower batch rate.
+- No query failed in any of the 14 runs, and no reservation file was left behind.
+
+**Cost.** Measured usage from CloudWatch (S3 request metrics filtered to the checkpoint prefix;
+EFS `DataWriteIOBytes`, `MetadataWriteIOBytes`, `MetadataReadIOBytes` on an otherwise idle file
+system) times the us-east-1 list prices from the AWS Price List API on the same day: S3
+PUT $0.005 per 1,000, GET/HEAD $0.004 per 10,000, DELETE free; EFS Elastic throughput $0.06 per GB
+written and $0.03 per GB read, where EFS documents that metadata writes are metered as writes and
+metadata reads as reads, in 1 KiB increments after the first 4 KiB.
+
+| | S3 (Spark default) | EFS, stock managers | EFS, this manager |
+|---|---|---|---|
+| Per micro-batch | 2.6 PUT, 1.3 GET, 26.8 HEAD, 2.5 DELETE | 153 KB data write, 75 KB metadata write, 129 KB metadata read | 152 KB data write, 113 KB metadata write, 137 KB metadata read |
+| Request or throughput cost per 1 million micro-batches | **~$24** | **~$18** | **~$20** |
+
+Most of the S3 cost is `HEAD` requests (existence checks, three quarters of them 404s), not the
+data itself. EFS storage at rest is $0.30 per GB-month against $0.023 for S3, but a checkpoint is
+small (0.6 to 1 MB per query here), so storage is a rounding error next to the per-batch I/O and
+next to compute (about $0.04 per 10-minute job for these pods). This manager adds about 14 % to
+EFS throughput charges, all of it metadata I/O.
+
+These are one day's numbers from one small configuration, with 20-row batches that exaggerate
+checkpoint cost relative to real work. Rerun the script on your own mount and bucket before
+drawing conclusions for your workload; it prints a `RESULT_JSON` line with the full breakdown.
+
 ## Limitations
 
 - Protects Structured Streaming checkpoints only. Not `RDD.checkpoint()`, DStreams, or batch output
@@ -227,4 +279,4 @@ data/CRC pair, restore a verified checkpoint rather than guessing.
 - `src/main/java/com/example/idempotentfs/spark/IdempotentRenameCheckpointFileManager.java`: the manager
 - `src/main/java/com/example/idempotentfs/spark/example/CheckpointDemo.java`: sample application
 - `src/test/java/...`: unit and integration tests (fault simulation, Spark write-path guard)
-- `scripts/`: helper scripts
+- `scripts/`: helper scripts, including the checkpoint benchmark `ss_checkpoint_bench.py`
