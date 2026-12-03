@@ -219,9 +219,10 @@ trigger, so one micro-batch starts as soon as the previous one commits and the b
 bounded by checkpoint I/O. The stateful variant adds `groupBy().count()`, which also checkpoints an
 HDFS-backed state store. One driver (2 cores, 3 GiB) and one executor (2 cores, 2 GiB) per job,
 all in one availability zone. EFS: Regional, General Purpose, Elastic throughput, NFS 4.1
-(`hard,noresvport,rsize=wsize=1 MiB`), mounted as a `ReadWriteMany` persistent volume. S3: `s3a://` through Hadoop's S3A connector,
-which is the only S3 connector in EMR on EKS and, since EMR 7.10, the default on EMR on EC2 as
-well (EMRFS is no longer the default there). Numbers are Spark's own `durationMs` from
+(`hard,noresvport,rsize=wsize=1 MiB`), mounted as a `ReadWriteMany` persistent volume. S3: `s3a://` through Hadoop's S3A connector. The EMR
+release guide names S3A as the default EMR S3 connector from 7.10 onward, and all four S3 runs
+resolved `s3a://` to `org.apache.hadoop.fs.s3a.S3AFileSystem` on EMR 7.14 (the EMR on EKS
+documentation does not name a connector). Numbers are Spark's own `durationMs` from
 `StreamingQueryProgress`; "commit" is `walCommit + commitOffsets`, the two atomic checkpoint writes
 per batch. Two runs per cell where two values are shown.
 
