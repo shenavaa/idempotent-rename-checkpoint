@@ -118,7 +118,9 @@ public class IdempotentRenameFalseSuccessTest {
     CancellableFSDataOutputStream out = stage(dst, NEW);
     LostReplyFileSystem.reset(true, Mode.FALSE_NOT_APPLIED);
     assertThrows(IOException.class, out::close);
-    assertEquals(1, LostReplyFileSystem.injected.get());
+    // Once through the checksum layer and once directly: a filesystem that declines to replace an
+    // existing file is asked again one layer down, and a genuine refusal there still fails.
+    assertEquals(2, LostReplyFileSystem.injected.get());
     assertReadable(OLD);
     assertArrayEquals(oldCrc, Files.readAllBytes(checksum(dst)));
     assertCounterDeltas(0, 0);

@@ -54,6 +54,7 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
   private static final AtomicLong RECOVERED = new AtomicLong();
   private static final AtomicLong RECOVERED_AFTER_REFRESH = new AtomicLong();
   private static final AtomicBoolean INODE_FALLBACK_WARNED = new AtomicBoolean();
+  private static final AtomicBoolean REPLACE_BELOW_LOGGED = new AtomicBoolean();
 
   private final RawLocalFileSystem local;
   private final ChecksumFileSystem checksums;
@@ -169,16 +170,40 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
       if (existing.isDirectory()) throw new IOException("Checkpoint destination is a directory: " + dst);
     }
     Long inode = inodeOf(src);
+    Long previous = existing != null && existing.isFile() ? inodeOf(dst) : null;
     ChecksumSnapshot crc = checksums == null || inode == null ? null : snapshotChecksum(src);
     IOException failure;
+    boolean declined = false;
     try {
       // Inspect the actual return, not super.renameTempFile(): the latter treats false as success
       // when overwrite is enabled and the *old* file still exists.
       if (fs().rename(src, dst)) return null;
       failure = new IOException("rename returned false: " + src + " -> " + dst);
+      declined = true;
     } catch (IOException e) {
       if (isInterruption(e)) throw e;
       failure = e;
+    }
+    // Hadoop's FileSystem.rename may decline to replace an existing file, and the class that Spark
+    // distributions with Hive resolve file:// to (ProxyLocalFileSystem) always does. A retried
+    // state store commit overwrites the file its earlier attempt published, so declining must not
+    // fail the task forever. When both names are provably untouched, replace the file with the
+    // mount's own atomic rename, one layer down, and move the checksum here.
+    boolean replaced = false;
+    FileSystem below = declined ? layerBelow() : null;
+    if (below != null && inode != null && previous != null
+        && inode.equals(inodeOf(src)) && previous.equals(inodeOf(dst))) {
+      if (REPLACE_BELOW_LOGGED.compareAndSet(false, true)) {
+        LOG.info("{} declines to replace an existing checkpoint file; replacing through {} instead "
+            + "(logged once).", fs().getClass().getName(), below.getClass().getName());
+      }
+      try {
+        replaced = below.rename(src, dst);
+      } catch (IOException e) {
+        if (isInterruption(e)) throw e;
+        e.addSuppressed(failure);
+        failure = e;
+      }
     }
     Evidence seen = confirmApplied(inode, fs(), src, dst);
     if (seen == null) throw failure;
@@ -193,7 +218,13 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
         throw incomplete;
       }
     }
-    return new Recovery(failure, inode, seen);
+    return replaced ? null : new Recovery(failure, inode, seen);
+  }
+
+  /** The filesystem under the outermost wrapper, or null when there is none. */
+  private FileSystem layerBelow() {
+    FileSystem below = checksums != null ? checksums.getRawFileSystem() : local;
+    return below == fs() ? null : below;
   }
 
   private static boolean isInterruption(IOException e) {

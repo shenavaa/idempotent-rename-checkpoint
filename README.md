@@ -61,6 +61,15 @@ file's inode before renaming. On an I/O error or a `false` return, it checks tha
 and the destination has that inode. If needed it refreshes directory lookups and checks again.
 An existing file is not proof of a successful overwrite. Without inode evidence the write fails.
 
+Some Hadoop filesystems return `false` instead of replacing an existing file. The one that matters
+is Hive's `ProxyLocalFileSystem`, which Spark distributions built with Hive (Apache Spark 3.5.1
+binaries, EMR 7.14) register for `file://`. Spark replaces a checkpoint file whenever a state
+store commit is retried after its executor died, so on those distributions every such retry
+would fail. When the rename returns `false`, the destination is an existing file, and both inodes
+are unchanged, the manager repeats the rename one layer down, on the filesystem under the
+wrapper, which is the mount's own atomic rename, and then moves the checksum itself. It logs this
+once per JVM at INFO. A refusal from that layer too is a genuine failure and fails the write.
+
 If Hadoop writes a `.crc` sidecar, recovery must also establish that the correct sidecar reached
 the destination. When the temp file was known not to have a sidecar, a stale destination checksum
 must be absent. If either step cannot be proved, `close()` fails rather than acknowledge a bad
@@ -163,6 +172,9 @@ file system wrapper on local disk, and covers:
   delta/snapshot/schema, RocksDB zip and changelog, file sink and source logs), checking exact
   results after restarts and that no temp files remain;
 - a random soak across six query shapes and two file systems;
+- overwriting an existing checkpoint file through a filesystem that declines to replace it (the
+  behaviour of Hive's `ProxyLocalFileSystem`), and through whatever class the classpath resolves
+  `file://` to;
 - fault cases: rejected overwrites, failed checksum repair, ambiguous replies, competing writers,
   lost delete replies, lost reservation LINK/UNLINK replies, dead-owner takeover (same query only;
   live, foreign, anonymous, legacy and unlockable owners all refused; untrusted filesystem types
@@ -175,6 +187,39 @@ file system wrapper on local disk, and covers:
 
 Tests run on local disk. They simulate the fault; they do not prove behaviour on a real shared
 filesystem. Validate on your own mount (see below) before relying on it in production.
+
+This project's own test classpath has no Hive jar, so `file://` resolves to Hadoop's
+`LocalFileSystem` there. The overwrite failure described above was invisible to `mvn test` and
+only appeared on a real cluster. Run the tests against your distribution's jars as well.
+
+### What was run on Amazon EFS
+
+Two EC2 hosts (Amazon Linux 2023, NFSv4.1) mounting one EFS filesystem, and a Spark 3.5.1
+standalone cluster on them (driver and one worker on host A, one worker on host B), four stateful
+queries per run with the checkpoint on the mount. One run of each, on 2026-12-03:
+
+| Scenario | Result |
+|---|---|
+| Holder killed with `kill -9` on A; B tries as the same query, then as another query | refused while alive; other query refused after death; same query took over |
+| `MULTI-CLIENT-PILOT.md`, all stages, two hosts | pass; the restart on B took over the reservation of the JVM halted on A |
+| A cut off from the mount target while holding; B polls as the same query (twice) | refused until 79 s and 85 s after the cut, then took over; A's process was alive throughout |
+| No faults, 150 s | 0 query failures, results exact, nothing left behind |
+| 8 executor kills (`kill -9`) in 260 s | 0 query failures, results exact, 2 state file reservations taken over |
+| Same, before the overwrite fix above | 110 query failures; the queries could not get past the first retried state commit |
+| Driver killed 5 times at arbitrary moments, same queries restarted | 0 query failures, results exact |
+| Driver killed 16 times just after a reservation appeared, same queries restarted | 0 query failures, results exact; see below for what the kills left |
+
+In the cut-off scenario the old writer, once reconnected, found its lock gone (`Stale file
+handle` writing through it) and failed its close without touching the new owner's marker. That
+was observed once. The second time, the cut-off writer had a rename in flight; the rename failed
+inside the client before the connection was restored and never reached the server, so what EFS
+does with a rename that arrives late from an expired client is **not** established by these runs.
+
+None of the 16 timed driver kills landed between taking a reservation and the rename; all landed
+after the rename. In six of them the published file was then deleted by hand, with everything
+stopped, to create a dead driver's reservation on an unpublished file; the restarted driver took
+over five (the sixth driver had already released). Only the pilot's halted JVM produced that
+state without such help.
 
 ## Validating on your mount
 
@@ -243,6 +288,14 @@ Kubernetes, a supervisor) has really stopped the old driver first.
 
 Spark's own rule that one checkpoint has one live query is what makes a same-query takeover safe;
 a different query on the same directory is a misconfiguration and stays blocked on purpose.
+
+A killed writer can also leave files that block nothing. If it dies after its rename and before
+its release, the `.lock` and `.claim` pair stays next to a file that was published; Spark does not
+write an offsets or commits batch number twice, so nobody asks for that name again (a state store
+file is the exception: a retried task rewrites it and takes the pair over). If it dies during its
+release, a `.claim` with a single link stays. Neither is removed automatically, and Spark's
+checkpoint cleanup does not know about them. In the EFS runs above, 16 of 21 driver kills left a
+pair for a published file.
 
 For a refused reservation, stop **all** users of that checkpoint, confirm no write or filesystem
 request is still in flight, and read the `.claim` sibling sharing the marker's inode: it says who
@@ -321,11 +374,14 @@ drawing conclusions for your workload; it prints a `RESULT_JSON` line with the f
   process or a client whose NFSv4 lease the server expired (see "If a checkpoint is reserved").
   A restart on another host after a *host* failure is refused as "alive" until that lease expires
   and must retry; the lease length is set by the server and is not stated on the Amazon EFS quotas
-  page, which does state that locks are advisory and limited to 512 per file. The takeover has
-  been exercised with real process kills on a local filesystem only, not yet on an EFS mount, and
-  the lease-expiry path has not been exercised at all.
-- Only ambiguous renames are recovered. Genuine failures, a backend that declines replacement,
-  or an identity that cannot be established may stop a query instead of losing a write silently.
+  page, which does state that locks are advisory and limited to 512 per file. On one EFS
+  filesystem a cut-off holder was taken over 79 s and 85 s after it was cut off (two measurements;
+  see "What was run on Amazon EFS", including what those runs did not establish).
+- Reservations and claims left by killed writers for files that were already published are not
+  cleaned up (see "If a checkpoint is reserved").
+- Only ambiguous renames are recovered. Genuine failures, a filesystem that still declines
+  replacement one layer below its wrapper, or an identity that cannot be established may stop a
+  query instead of losing a write silently.
 
 ## Files
 
