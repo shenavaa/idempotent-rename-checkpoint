@@ -8,7 +8,6 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
-import java.util.List;
 import java.util.Properties;
 
 /** One role in a bounded, multi-process experiment. Normally launched by scripts/run-multi-client.sh. */
@@ -69,20 +68,22 @@ public final class MultiClientPilot {
         }
         case "reconcile" -> {
           r.claim(stage, "orphan-verified", "crash-exited", "seed-done", "peer-done");
-          PilotStream.verifyBeforeRemoval(r); // read-only, repeat immediately before unlink
+          // With identity-carrying claims the operator removes nothing. This stage only confirms,
+          // read-only, that the halted owner's pair is still in place and names the seed query, so
+          // that the following resume stage demonstrably takes it over rather than finding it gone.
+          PilotStream.verifyBeforeRemoval(r);
           Path marker = PilotStream.orphanMarker(r);
           Path claim = PilotStream.orphanClaim(r);
-          // The reservation is a hard link, so the interrupted owner leaves the shared marker and
-          // its private claim. Remove the marker first: while it exists the claim is the evidence
-          // that identifies its owner.
-          for (Path entry : claim.equals(marker) ? List.of(marker) : List.of(marker, claim)) {
-            if (!entry.startsWith(r.root) || !entry.getParent().toRealPath().equals(entry.getParent())
-                || !Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS) || Files.size(entry) != 0) {
-              throw new IOException("Unexpected orphan entry; leave untouched: " + entry);
-            }
+          if (claim.equals(marker) || !claim.startsWith(r.root)
+              || !Files.isRegularFile(claim, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Expected the halted owner's claim beside " + marker);
           }
-          Files.delete(marker); // one specific disposable-run marker, once, after explicit confirmation
-          if (!claim.equals(marker)) Files.delete(claim);
+          String text = PilotStream.claimText(r);
+          if (!text.contains("lock=fcntl\n")) {
+            throw new IOException("The halted owner recorded no lock; automatic takeover is not possible: " + text);
+          }
+          System.out.println("Reservation left in place for the owner's restart to take over.\nClaim: " + claim
+              + "\n" + text.strip().replace("\n", "\n  "));
           r.signal("reconciled");
         }
         case "resume" -> {

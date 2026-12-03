@@ -209,14 +209,365 @@ public class CheckpointRenameGuardTest {
   }
 
 
+  // ---- dead-owner takeover -------------------------------------------------------------------
+
+  private static final CheckpointRenameGuard.Owner QUERY_A =
+      new CheckpointRenameGuard.Owner("query-a", "run-1", "host-a", 11);
+  private static final CheckpointRenameGuard.Owner QUERY_A_RESTARTED =
+      new CheckpointRenameGuard.Owner("query-a", "run-2", "host-b", 22);
+  private static final CheckpointRenameGuard.Owner QUERY_B =
+      new CheckpointRenameGuard.Owner("query-b", "run-9", "host-a", 33);
+
+  private void assertRefused(IOException error, String reason) {
+    assertBusy(error);
+    assertTrue("expected reason '" + reason + "' in: " + error.getMessage(), error.getMessage().contains(reason));
+  }
+
+  /** A paused writer of the same query keeps its reservation: liveness, not identity, decides. */
+  @Test
+  public void aLiveOwnerOfTheSameQueryIsNeverTakenOver() throws Exception {
+    try (CheckpointRenameGuard live = CheckpointRenameGuard.acquire(dest(), QUERY_A)) {
+      assertRefused(assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest(), QUERY_A_RESTARTED)),
+          "its owner is alive");
+      assertRefused(assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest(), QUERY_A)),
+          "its owner is alive");
+      assertTrue(Files.isRegularFile(marker()));
+    }
+    assertFalse(Files.exists(marker()));
+  }
+
+  @Test
+  public void anotherQuerysReservationIsRespectedEvenWhenItsOwnerIsDead() throws Exception {
+    killedOwner(QUERY_B);
+    assertRefused(assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest(), QUERY_A)),
+        "belongs to query query-b");
+    assertTrue("the dead owner's pair must stay for the operator", Files.isRegularFile(marker()));
+    assertEquals(1, claims().size());
+  }
+
+  @Test
+  public void anAnonymousWriterNeitherTakesOverNorIsTakenOver() throws Exception {
+    killedOwner(QUERY_A);
+    assertRefused(assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest())),
+        "no query identity");
+    cleanDirectory();
+    killedOwner(CheckpointRenameGuard.Owner.ANONYMOUS);
+    assertRefused(assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest(), QUERY_A)),
+        "carries no identity");
+  }
+
+  /** The pre-identity format: an empty claim. Nothing may be inferred from it. */
+  @Test
+  public void anEmptyLegacyClaimIsNeverTakenOver() throws Exception {
+    Path legacy = temp.getRoot().toPath()
+        .resolve(MARKER.replace(".lock", ".00000000-0000-0000-0000-000000000000.claim"));
+    Files.createFile(legacy);
+    Files.createLink(marker(), legacy);
+    assertRefused(assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest(), QUERY_A)),
+        "carries no identity");
+    assertTrue(Files.isRegularFile(marker()));
+  }
+
+  @Test
+  public void aClaimWhoseOwnerCouldNotLockIsNeverTakenOver() throws Exception {
+    LosingMount mount = new LosingMount();
+    mount.refuseLocks = true; // the dead owner ran on a mount without working locks
+    killedOwner(QUERY_A, mount);
+    assertRefused(assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest(), QUERY_A_RESTARTED)),
+        "recorded no lock");
+    assertTrue(Files.isRegularFile(marker()));
+  }
+
+  /** The restart case: a dead run of the same query is taken over, and only then. */
+  @Test
+  public void aDeadOwnerOfTheSameQueryIsTakenOverByItsRestart() throws Exception {
+    Path deadClaim = killedOwner(QUERY_A);
+    long deadInode = (Long) Files.getAttribute(marker(), "unix:ino");
+    try (CheckpointRenameGuard taker = CheckpointRenameGuard.acquire(dest(), QUERY_A_RESTARTED)) {
+      assertTrue(Files.isRegularFile(marker()));
+      assertFalse("the dead owner's claim must be removed", Files.exists(deadClaim));
+      assertTrue("the marker must now be the taker's own inode",
+          deadInode != (Long) Files.getAttribute(marker(), "unix:ino"));
+      assertEquals(1, claims().size());
+      // While the taker holds it, a further restart is a live contender again.
+      assertRefused(assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest(), QUERY_A)),
+          "its owner is alive");
+    }
+    assertFalse(Files.exists(marker()));
+    assertEquals(0, claims().size());
+  }
+
+  /** Taking over a dead owner must not disturb the real recovery path: a lost LINK reply afterwards. */
+  @Test
+  public void takeoverComposesWithALostLinkReply() throws Exception {
+    killedOwner(QUERY_A);
+    LosingMount mount = new LosingMount();
+    mount.loseLinkReply = true; // the retry after takeover loses its reply
+    try (CheckpointRenameGuard taker = CheckpointRenameGuard.acquire(dest(), mount, QUERY_A_RESTARTED)) {
+      assertEquals(1, mount.lostLinkReplies);
+      assertTrue(Files.isRegularFile(marker()));
+    }
+    assertFalse(Files.exists(marker()));
+    assertEquals(0, claims().size());
+  }
+
+  /** Two restarts racing for one dead owner: exactly one wins, the other sees a live owner. */
+  @Test
+  public void concurrentTakeoversAreSerializedByTheDeadOwnersLock() throws Exception {
+    killedOwner(QUERY_A);
+    ExecutorService pool = Executors.newFixedThreadPool(4);
+    try {
+      List<Future<Object>> results = new java.util.ArrayList<>();
+      CountDownLatch go = new CountDownLatch(1);
+      for (int i = 0; i < 4; i++) {
+        results.add(pool.submit(() -> {
+          go.await();
+          try {
+            return CheckpointRenameGuard.acquire(dest(), QUERY_A_RESTARTED);
+          } catch (IOException e) {
+            return e;
+          }
+        }));
+      }
+      go.countDown();
+      int winners = 0;
+      for (Future<Object> f : results) {
+        Object r = f.get(30, SECONDS);
+        if (r instanceof CheckpointRenameGuard g) {
+          winners++;
+          assertTrue(Files.isRegularFile(marker()));
+          g.close();
+        } else {
+          assertBusy((IOException) r);
+        }
+      }
+      assertEquals("exactly one taker may win", 1, winners);
+    } finally {
+      pool.shutdownNow();
+    }
+    assertFalse(Files.exists(marker()));
+    assertEquals(0, claims().size());
+  }
+
+  /**
+   * A real dead process, not a simulation: a child JVM acquires with QUERY_A and is killed while
+   * holding the reservation. Its fcntl lock dies with it; a same-query writer here takes over.
+   */
+  @Test
+  public void aReservationOrphanedByAKilledProcessIsTakenOverByTheSameQuery() throws Exception {
+    Process child = new ProcessBuilder(System.getProperty("java.home") + "/bin/java",
+        "-cp", System.getProperty("java.class.path"), HoldAndWait.class.getName(), dest().toString())
+        .redirectErrorStream(true).start();
+    try (var out = new java.io.BufferedReader(new java.io.InputStreamReader(child.getInputStream()))) {
+      String line;
+      while ((line = out.readLine()) != null && !line.equals("HELD")) { }
+      assertEquals("child did not reach HELD", "HELD", line);
+      assertTrue(Files.isRegularFile(marker()));
+      // Still alive: it must be refused by the lock, not by identity.
+      assertRefused(assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest(), QUERY_A_RESTARTED)),
+          "its owner is alive");
+      child.destroyForcibly();
+    }
+    assertTrue(child.waitFor(30, SECONDS));
+    assertTrue("the killed child must leave its pair behind", Files.isRegularFile(marker()));
+    assertEquals(1, claims().size());
+    try (CheckpointRenameGuard taker = CheckpointRenameGuard.acquire(dest(), QUERY_A_RESTARTED)) {
+      assertEquals("the dead child's claim is gone, only the taker's remains", 1, claims().size());
+    }
+    assertFalse(Files.exists(marker()));
+    assertEquals(0, claims().size());
+  }
+
+  public static final class HoldAndWait {
+    public static void main(String[] args) throws Exception {
+      CheckpointRenameGuard held = CheckpointRenameGuard.acquire(Path.of(args[0]), QUERY_A);
+      System.out.println("HELD");
+      System.out.flush();
+      Thread.sleep(60_000); // the parent kills us long before this
+      held.close();
+    }
+  }
+
+  /**
+   * POSIX drops every fcntl lock a process holds on a file as soon as that process closes
+   * <em>any</em> descriptor for it. A contender inside the owner's own JVM (another attempt of the
+   * same task, say) must therefore never open the owner's claim: doing so would leave a live
+   * reservation looking dead to every other process, which would then take it over.
+   */
+  @Test
+  public void contentionInsideTheOwnersProcessDoesNotMakeItLookDeadToOtherProcesses() throws Exception {
+    try (CheckpointRenameGuard live = CheckpointRenameGuard.acquire(dest(), QUERY_A)) {
+      long ownersInode = (Long) Files.getAttribute(marker(), "unix:ino");
+      assertRefused(assertThrows(IOException.class, () -> CheckpointRenameGuard.acquire(dest(), QUERY_A_RESTARTED)),
+          "its owner is alive");
+      String seen = inAnotherProcess(ContendAsRestart.class, dest());
+      assertTrue("another process must still see the owner alive, but: " + seen,
+          seen.startsWith("REFUSED") && seen.contains("its owner is alive"));
+      assertEquals("the live owner's reservation must be untouched",
+          ownersInode, (long) (Long) Files.getAttribute(marker(), "unix:ino"));
+      assertEquals(1, claims().size());
+    }
+    assertFalse(Files.exists(marker()));
+    assertEquals(0, claims().size());
+  }
+
+  /** The same rule for the lock a taker holds on a dead owner's claim while it takes over. */
+  @Test
+  public void aLockHeldByThisProcessIsNeverReopenedByIt() throws Exception {
+    Path file = temp.newFile("locked").toPath();
+    CheckpointRenameGuard.Mount mount = new CheckpointRenameGuard.Mount();
+    try (CheckpointRenameGuard.Mount.ClaimLock held = mount.tryLock(file)) {
+      assertTrue(held != null);
+      assertTrue("a second attempt in this process must report it held", mount.tryLock(file) == null);
+      assertEquals("HELD", inAnotherProcess(ProbeLock.class, file));
+    }
+    assertEquals("FREE", inAnotherProcess(ProbeLock.class, file));
+    try (CheckpointRenameGuard.Mount.ClaimLock again = mount.tryLock(file)) {
+      assertTrue("a released lock must be lockable again in this process", again != null);
+    }
+  }
+
+  private static String inAnotherProcess(Class<?> main, Path argument) throws Exception {
+    Process child = new ProcessBuilder(System.getProperty("java.home") + "/bin/java",
+        "-cp", System.getProperty("java.class.path"), main.getName(), argument.toString())
+        .redirectErrorStream(true).start();
+    String result = null;
+    try (var out = new java.io.BufferedReader(new java.io.InputStreamReader(child.getInputStream()))) {
+      String line;
+      while ((line = out.readLine()) != null) {
+        if (line.startsWith("RESULT ")) result = line.substring("RESULT ".length());
+      }
+    }
+    assertTrue(child.waitFor(60, SECONDS));
+    assertTrue("child printed no result", result != null);
+    return result;
+  }
+
+  public static final class ContendAsRestart {
+    public static void main(String[] args) throws Exception {
+      try (CheckpointRenameGuard taken = CheckpointRenameGuard.acquire(Path.of(args[0]), QUERY_A_RESTARTED)) {
+        System.out.println("RESULT TOOK OVER A RESERVATION");
+      } catch (IOException e) {
+        System.out.println("RESULT REFUSED " + e.getMessage());
+      }
+    }
+  }
+
+  public static final class ProbeLock {
+    public static void main(String[] args) throws Exception {
+      try (var channel = java.nio.channels.FileChannel.open(Path.of(args[0]), java.nio.file.StandardOpenOption.WRITE)) {
+        System.out.println("RESULT " + (channel.tryLock() == null ? "HELD" : "FREE"));
+      }
+    }
+  }
+
+  /** Leaves exactly what a writer killed between link and release leaves: linked marker, unlocked claim. */
+  private Path killedOwner(CheckpointRenameGuard.Owner owner) throws IOException {
+    return killedOwner(owner, new CheckpointRenameGuard.Mount());
+  }
+
+  private Path killedOwner(CheckpointRenameGuard.Owner owner, CheckpointRenameGuard.Mount mount) throws IOException {
+    dropLockWithoutClosing(CheckpointRenameGuard.acquire(dest(), mount, owner));
+    List<String> left = claims();
+    assertEquals(1, left.size());
+    return temp.getRoot().toPath().resolve(left.get(0));
+  }
+
+  /** Drops the lock the way a dead process, or an expired NFSv4 lease, does: close() never runs. */
+  private static void dropLockWithoutClosing(CheckpointRenameGuard guard) throws IOException {
+    try {
+      var lock = CheckpointRenameGuard.class.getDeclaredField("lock");
+      lock.setAccessible(true);
+      java.io.Closeable held = (java.io.Closeable) lock.get(guard);
+      if (held != null) held.close();
+    } catch (ReflectiveOperationException e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  /**
+   * NFSv3 locks can be local to one client (nolock, local_lock), and nothing is known about an
+   * unrecognized filesystem. A free lock proves nothing there, so none is recorded and none is trusted.
+   */
+  @Test
+  public void locksAreOnlyTrustedWhereEveryClientSharesThem() throws Exception {
+    for (String type : new String[] {"nfs", "cifs", "fuse", "lustre"}) {
+      LosingMount mount = new LosingMount();
+      mount.fileSystemType = type;
+      Path claim = killedOwner(QUERY_A, mount);
+      assertTrue(type + ": " + Files.readString(claim), Files.readString(claim).contains("lock=none\n"));
+      assertRefused(assertThrows(IOException.class,
+          () -> CheckpointRenameGuard.acquire(dest(), mount, QUERY_A_RESTARTED)), "recorded no lock");
+      assertTrue(Files.isRegularFile(marker()));
+      cleanDirectory();
+    }
+    // A claim that was locked is still not taken over through a mount whose locks are not trusted.
+    killedOwner(QUERY_A);
+    LosingMount untrusted = new LosingMount();
+    untrusted.fileSystemType = "nfs";
+    assertRefused(assertThrows(IOException.class,
+        () -> CheckpointRenameGuard.acquire(dest(), untrusted, QUERY_A_RESTARTED)), "liveness cannot be decided");
+    assertTrue(Files.isRegularFile(marker()));
+    cleanDirectory();
+    // NFSv4 locks are server state shared by every client.
+    LosingMount v4 = new LosingMount();
+    v4.fileSystemType = "nfs4";
+    Path claim = killedOwner(QUERY_A, v4);
+    assertTrue(Files.readString(claim).contains("lock=fcntl\n"));
+    try (CheckpointRenameGuard taker = CheckpointRenameGuard.acquire(dest(), v4, QUERY_A_RESTARTED)) {
+      assertTrue(Files.isRegularFile(marker()));
+    }
+    assertFalse(Files.exists(marker()));
+  }
+
+  /**
+   * A writer can lose its lock while it is still running: the server expires the lease of a client
+   * it cannot reach, and a restart then takes over. When the first writer comes back it must not
+   * remove the restart's marker, and must not report its write as an ordinary success.
+   */
+  @Test
+  public void aWriterWhoseReservationWasTakenOverFailsAndLeavesTheNewOwnersMarker() throws Exception {
+    CheckpointRenameGuard cutOff = CheckpointRenameGuard.acquire(dest(), QUERY_A);
+    dropLockWithoutClosing(cutOff);
+    try (CheckpointRenameGuard restart = CheckpointRenameGuard.acquire(dest(), QUERY_A_RESTARTED)) {
+      long restartsInode = (Long) Files.getAttribute(marker(), "unix:ino");
+      IOException error = assertThrows(IOException.class, cutOff::close);
+      assertTrue(error.getMessage(), error.getMessage().contains("was taken over by another writer"));
+      assertEquals("the new owner's marker must survive",
+          restartsInode, (long) (Long) Files.getAttribute(marker(), "unix:ino"));
+      assertEquals(1, claims().size());
+    }
+    assertFalse(Files.exists(marker()));
+    assertEquals(0, claims().size());
+  }
+
+  private void cleanDirectory() throws IOException {
+    try (var entries = Files.list(temp.getRoot().toPath())) {
+      for (Path p : entries.collect(Collectors.toList())) Files.delete(p);
+    }
+  }
+
   private static final class LosingMount extends CheckpointRenameGuard.Mount {
     private boolean loseLinkReply;
     private boolean loseUnlinkReply;
     private boolean refuseUnlink;
     private boolean refuseLink;
+    private boolean refuseLocks;
     private boolean hideInodes;
+    private String fileSystemType; // null: whatever the test directory really is
     private int lostLinkReplies;
     private int lostUnlinkReplies;
+
+    @Override
+    String fileSystemType(Path file) {
+      return fileSystemType != null ? fileSystemType : super.fileSystemType(file);
+    }
+
+    @Override
+    CheckpointRenameGuard.Mount.ClaimLock tryLock(Path file) throws IOException {
+      if (refuseLocks) throw new IOException("simulated mount without advisory locks");
+      return super.tryLock(file);
+    }
 
     @Override
     void createLink(Path link, Path existing) throws IOException {

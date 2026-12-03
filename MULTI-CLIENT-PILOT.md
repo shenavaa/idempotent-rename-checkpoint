@@ -49,20 +49,26 @@ the Spark distribution's full jar classpath (e.g. `"$SPARK_HOME/jars/*"`) to use
    halts with code 73 inside the data rename for `offsets/1`, with the actual reservation held and
    before publishing the offset. The launcher requires both that exit code and the phase signal.
    Only after it returns successfully, run `"$PILOT" inspect "$RUN"` on B. A pass at this stage
-   means B found the intended orphan and could **not** publish over it. It does not mean recovery
-   is complete. The reservation is deliberately left in place: both the `.lock` marker and the
-   halted owner's `.claim` file that shares its inode.
+   means B found the intended orphan and, writing as a *different* query, could **not** publish
+   over it even though the owner is dead. It does not mean recovery is complete. The reservation
+   is deliberately left in place: both the `.lock` marker and the halted owner's `.claim` file that
+   shares its inode and names the seed query.
 
 4. **Manual checkpoint.** Wait for A and B's previous commands to exit. Verify no other process,
    query, maintenance job or filesystem request can still write this run. Back up its checkpoint
-   **and sink evidence**. Review the printed marker path, the last committed batch, and the
-   unpublished next offset. If anything is uncertain, **stop here**. Do not use timeouts, marker age,
-   a wildcard, a different UUID, or this tool against an application checkpoint.
+   **and sink evidence**. Review the printed marker path, the claim's recorded owner (query id,
+   run id, host, pid, `lock=fcntl`), the last committed batch, and the unpublished next offset. If
+   anything is uncertain, **stop here**.
 
 5. **B: reconcile and resume; A: roll back.** Only after the previous step and only for this pilot,
-   use the UUID from `inspect`. Reconciliation rechecks the saved state and deletes one specific
-   empty reservation (the `.lock` marker and the claim sharing its inode). It does not delete data,
-   CRCs, or other writers' private files.
+   use the UUID from `inspect`. Reconciliation is read-only: it rechecks the saved state and that
+   the halted owner's claim names the seed query and recorded a lock. It deletes nothing. `resume`
+   then restarts the **same** query on the still-reserved checkpoint and must take the reservation
+   over by itself (the halted JVM's lock died with it), logging `Took over checkpoint reservation`,
+   and commit batch 1. A pass here is the automatic recovery working end to end on your mount.
+   This needs an NFSv4 mount (`filesystem.type=nfs4` in the report). On NFSv3 the manager records
+   `lock=none` by design, so `reconcile` stops with "recorded no lock" and the orphan has to be
+   removed by hand as described in the README.
 
    ```sh
    # On B, set RUN_UUID to the value printed by inspect:
@@ -90,9 +96,8 @@ scratch=$(mktemp -d)
 "$PILOT" rehearse "$scratch"
 ```
 
-This launches independent local processes in the same order, including the real JVM exit. Only
-for the run **it just created**, the launcher performs the known-orphan reconciliation after the
-workers have exited. It keeps per-stage logs and marks `report.properties` as
+This launches independent local processes in the same order, including the real JVM exit. It
+keeps per-stage logs and marks `report.properties` as
 `mode=local-process-rehearsal`; this **does not validate two kernel caches or NFS**. In either mode,
 the lost reply is injected at Hadoop's rename boundary, not by dropping packets. A mounted pass
 does not prove server-side replay behavior, exactly-once delivery for other sinks, or production

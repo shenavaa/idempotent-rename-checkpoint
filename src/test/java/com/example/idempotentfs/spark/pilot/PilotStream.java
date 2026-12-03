@@ -88,10 +88,20 @@ public final class PilotStream {
   static void orphan(PilotRun r) throws Exception {
     r.await("crash-exited"); // The launcher, not the signal inside the dying JVM, proves exit 73.
     verifyBeforeRemoval(r);
+    // The halted owner recorded who it was. A contender that is not that query, or that has no
+    // identity at all, must be refused even though the owner is dead. The same query's restart is
+    // the only writer allowed to take over, and only in the resume stage.
+    String claim = claimText(r);
+    UUID owner = UUID.fromString(text(stream(r).resolve("seed.receipt")).lines()
+        .filter(l -> l.startsWith("queryId=")).findFirst().orElseThrow().substring("queryId=".length()));
+    require(claim.contains("query=" + owner + "\n"), "Claim does not name the seed query: " + claim);
+    require(claim.contains("lock=fcntl\n"), "Claim does not record a held lock: " + claim);
     var dst = hpath(target(r));
     Configuration conf = new Configuration(false);
     conf.setClass("fs.file.impl", LocalFileSystem.class, FileSystem.class);
     conf.setBoolean("fs.file.impl.disable.cache", true);
+    conf.set(IdempotentRenameCheckpointFileManager.QUERY_ID_KEY, UUID.randomUUID().toString()); // another query
+    conf.set(IdempotentRenameCheckpointFileManager.RUN_ID_KEY, UUID.randomUUID().toString());
     var manager = new IdempotentRenameCheckpointFileManager(dst, conf);
     try (var fs = manager.fs()) {
       CancellableFSDataOutputStream out = manager.createAtomic(dst, false);
@@ -107,14 +117,15 @@ public final class PilotStream {
       } catch (IOException busy) {
         if (busy instanceof org.apache.hadoop.fs.FileAlreadyExistsException
             || !(busy.getCause() instanceof java.nio.file.FileAlreadyExistsException exists)
-            || !orphanMarker(r).toString().equals(exists.getFile())) {
-          throw new IOException("Expected reservation BUSY with NIO EEXIST at " + orphanMarker(r), busy);
+            || !orphanMarker(r).toString().equals(exists.getFile())
+            || !busy.getMessage().contains("belongs to query " + owner)) {
+          throw new IOException("Expected reservation BUSY (other query) with NIO EEXIST at " + orphanMarker(r), busy);
         }
       }
     }
     verifyBeforeRemoval(r); // Failed close must not have removed/replaced the guard or published data.
     System.out.println("{\"streamPhase\":\"orphan\",\"batchIds\":[0],\"target\":\"offsets/1\","
-        + "\"finalPresent\":false,\"markerPresent\":true,\"contender\":\"BUSY_NIO_EEXIST\"}");
+        + "\"finalPresent\":false,\"markerPresent\":true,\"contender\":\"BUSY_OTHER_QUERY\"}");
   }
 
   /** Read-only, also on failure: no probe, Spark query, Hadoop checksum quarantine, or unlink. */
@@ -125,7 +136,9 @@ public final class PilotStream {
   }
 
   static void resume(PilotRun r) throws Exception {
-    verifySeed(r, 0, 1, false); // No marker; file 1 was already enumerated, not committed or delivered.
+    // The reservation the halted owner left is still in place: this stage proves the restart of
+    // the same query takes it over by itself, because the owner's lock died with its process.
+    verifySeed(r, 0, 1, true);
     UUID id = runBatch(r, "resume", 1, false, false);
     require(id.equals(verifySeed(r, 1, 1, false)), "Resume used a different query ID");
     report("resume", id, 1, "idempotent");
@@ -263,8 +276,15 @@ public final class PilotStream {
     Path p = orphanMarker(r);
     require(p.equals(p.toRealPath()), "Refusing aliased marker: " + p);
     var a = Files.readAttributes(p, BasicFileAttributes.class, NOFOLLOW_LINKS);
-    require(a.isRegularFile() && a.size() == 0, "Expected an empty reservation file: " + p);
+    require(a.isRegularFile() && a.size() <= 4096, "Expected a small reservation file: " + p);
     return (long) Files.getAttribute(p, "unix:ino", NOFOLLOW_LINKS);
+  }
+
+  /** The owner identity the halted writer recorded in its claim; the takeover decides on it. */
+  static String claimText(PilotRun r) throws IOException {
+    Path claim = orphanClaim(r);
+    require(!claim.equals(orphanMarker(r)), "No claim shares the marker's inode");
+    return Files.readString(claim);
   }
 
   /**

@@ -164,8 +164,12 @@ file system wrapper on local disk, and covers:
   results after restarts and that no temp files remain;
 - a random soak across six query shapes and two file systems;
 - fault cases: rejected overwrites, failed checksum repair, ambiguous replies, competing writers,
-  lost delete replies, lost reservation LINK/UNLINK replies, and the difference between an I/O
-  error and a programming error;
+  lost delete replies, lost reservation LINK/UNLINK replies, dead-owner takeover (same query only;
+  live, foreign, anonymous, legacy and unlockable owners all refused; untrusted filesystem types
+  refused; racing takers serialized; a real killed process; contention inside the owner's own JVM
+  not making it look dead to other processes; a writer whose reservation was taken over failing
+  without removing the new owner's marker), and the difference between an I/O error and a
+  programming error;
 - the list of Spark code paths that write checkpoints (bytecode scan), which fails if a Spark
   upgrade adds a path the tests do not cover.
 
@@ -202,11 +206,48 @@ LINK (continue as owner) from another writer's live reservation (busy), and can 
 whose UNLINK reply was lost instead of reporting a write that already succeeded as failed. Both
 names belong to one reservation; treat them as a pair.
 
-A crash, or a permissions error, can still leave a marker and stop progress for that filename.
-There is no timeout and no automatic lock stealing. Stop **all** users of that checkpoint,
-confirm no write or filesystem request is still in flight, and inspect the named data and `.crc`
-against the last known-good batch. The `.claim` sibling sharing the marker's inode identifies the
-owner. Back up the checkpoint before removing only a confirmed orphan pair. Never remove a marker
+A crash, or a permissions error, can still leave a pair behind, and the next writer of that
+filename (after a restart, the very next micro-batch) cannot proceed until it is resolved. The
+manager resolves the common case itself. It applies no timeout of its own:
+
+- Each claim records the Spark **query id** (persistent across restarts), the run id, host, pid and
+  time, and the writer holds an exclusive advisory lock (`fcntl`) on its claim for as long as it
+  holds the reservation. The filesystem, not this library, decides whether the owner is alive: a
+  dead process loses its lock when the kernel closes its descriptors, and a client the server can
+  no longer reach loses it when its NFSv4 lease expires. A paused writer on a reachable client
+  keeps it.
+- A writer that finds the name taken reads the holder's claim. It takes the reservation over
+  **only** when the claim names the same query id as its own, records that a lock was held, and
+  the lock can now be taken. The takeover runs while holding the dead owner's lock, so two
+  restarts racing for one orphan cannot both win. It logs a WARN naming the dead owner.
+- Everything else is refused as *busy*: a live owner, a claim from a different query, an empty or
+  unreadable claim (including one written by a version of this manager before claims carried
+  identity), a claim whose owner could not lock, a writer that has no Spark identity itself, or a
+  filesystem whose locks are not known to be shared by all of its clients.
+
+Locks are trusted only on NFSv4 (`nfs4`, which is what Amazon EFS mounts as) and on filesystems
+that a single host mounts (ext4, xfs, tmpfs, overlay, APFS and similar). On NFSv3 a lock can be
+local to one client (`nolock`, `local_lock`), so there, and on any unrecognized filesystem type,
+every claim records `lock=none`, a WARN is logged once, and nothing is ever taken over.
+
+**A free lock does not always mean a dead process.** The NFSv4 server may also release the locks
+of a client it has not heard from for longer than its lease period (RFC 8881, section 8.4.3). If a
+driver is cut off from the filesystem for that long and the query is restarted elsewhere, the
+restart takes over while the first driver may still be running. This library cannot stop that
+driver, and a rename it had already sent can still be applied later and replace the restart's
+file. Spark has no fencing for two live drivers of one query either; before this feature the
+reservation happened to block the restart in that case, and now it does not. When the cut-off
+writer comes back it checks the marker, and if it is no longer its own it leaves it alone and
+fails its write; that check is best effort. Make sure whatever restarts the query (YARN,
+Kubernetes, a supervisor) has really stopped the old driver first.
+
+Spark's own rule that one checkpoint has one live query is what makes a same-query takeover safe;
+a different query on the same directory is a misconfiguration and stays blocked on purpose.
+
+For a refused reservation, stop **all** users of that checkpoint, confirm no write or filesystem
+request is still in flight, and read the `.claim` sibling sharing the marker's inode: it says who
+held it and whether it was locked. Inspect the named data and `.crc` against the last known-good
+batch. Back up the checkpoint before removing only a confirmed orphan pair. Never remove a marker
 by age, clean them up with a wildcard, or remove one while writers are live. If unsure of the
 data/CRC pair, restore a verified checkpoint rather than guessing.
 
@@ -241,6 +282,9 @@ per batch. Two runs per cell where two values are shown.
   `FileContextBased` manager on the same mount. On a job with a trigger interval of seconds this is
   a few percent; on a job that is already commit-bound it is a 20 to 30 % lower batch rate.
 - No query failed in any of the 14 runs, and no reservation file was left behind.
+- These runs used the build before dead-owner takeover was added. That feature adds a lock, a
+  small write and a flush of the claim file for every published file, so the overhead on EFS is
+  expected to be higher than the figures above. It has not been re-measured.
 
 **Cost.** Measured usage from CloudWatch (S3 request metrics filtered to the checkpoint prefix;
 EFS `DataWriteIOBytes`, `MetadataWriteIOBytes`, `MetadataReadIOBytes` on an otherwise idle file
@@ -272,7 +316,14 @@ drawing conclusions for your workload; it prints a `RESULT_JSON` line with the f
   leave data, a stale checksum, or a private temp file on disk. **A failed close is not proof that
   nothing changed.** Stop and inspect before resuming; do not delete the checksum to silence an error.
 - The destination reservation coordinates cooperating writers only. It is not a distributed
-  query lock, a fencing token, or an exactly-once guarantee for the sink.
+  query lock, a fencing token, or an exactly-once guarantee for the sink. Dead-owner takeover
+  trusts the filesystem's advisory locks, so it inherits their meaning: a free lock is a dead
+  process or a client whose NFSv4 lease the server expired (see "If a checkpoint is reserved").
+  A restart on another host after a *host* failure is refused as "alive" until that lease expires
+  and must retry; the lease length is set by the server and is not stated on the Amazon EFS quotas
+  page, which does state that locks are advisory and limited to 512 per file. The takeover has
+  been exercised with real process kills on a local filesystem only, not yet on an EFS mount, and
+  the lease-expiry path has not been exercised at all.
 - Only ambiguous renames are recovered. Genuine failures, a backend that declines replacement,
   or an identity that cannot be established may stop a query instead of losing a write silently.
 

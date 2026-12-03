@@ -57,9 +57,19 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
 
   private final RawLocalFileSystem local;
   private final ChecksumFileSystem checksums;
+  private final Configuration conf;
 
   private enum Evidence { DIRECT, AFTER_REFRESH }
   private record Recovery(IOException failure, long inode, Evidence evidence) { }
+
+  /**
+   * Explicit identity for the dead-owner takeover, for writers outside a Spark task or driver
+   * (set both, or neither). Inside Spark the manager reads the query id and run id itself.
+   */
+  public static final String QUERY_ID_KEY = "idempotentfs.checkpoint.queryId";
+  public static final String RUN_ID_KEY = "idempotentfs.checkpoint.runId";
+
+  private static final String HOST = hostName();
 
   /** How many of the recovered renames were only visible after refreshing the directory. */
   public static long recoveredAfterRefreshCount() {
@@ -90,12 +100,52 @@ public class IdempotentRenameCheckpointFileManager extends FileSystemBasedCheckp
           + fs().getClass().getName() + " for " + path);
     }
     checksums = found;
+    conf = hadoopConf;
+  }
+
+  /**
+   * The Spark query this writer belongs to, or anonymous. Spark publishes the persistent query id
+   * as the local property {@code sql.streaming.queryId} and the per-start run id as the job group,
+   * both on the driver thread that runs the micro-batch and, copied, on every task of that batch.
+   */
+  CheckpointRenameGuard.Owner owner() {
+    String queryId = conf.get(QUERY_ID_KEY);
+    String runId = conf.get(RUN_ID_KEY);
+    if (queryId == null) {
+      try {
+        org.apache.spark.TaskContext task = org.apache.spark.TaskContext.get();
+        if (task != null) {
+          queryId = task.getLocalProperty("sql.streaming.queryId");
+          runId = task.getLocalProperty("spark.jobGroup.id");
+        } else {
+          scala.Option<org.apache.spark.sql.SparkSession> active =
+              org.apache.spark.sql.SparkSession.getActiveSession();
+          if (active.isDefined()) {
+            org.apache.spark.SparkContext sc = active.get().sparkContext();
+            queryId = sc.getLocalProperty("sql.streaming.queryId");
+            runId = sc.getLocalProperty("spark.jobGroup.id");
+          }
+        }
+      } catch (RuntimeException | LinkageError e) {
+        LOG.debug("No Spark identity available for the checkpoint reservation", e);
+      }
+    }
+    if (queryId == null || queryId.isEmpty()) return CheckpointRenameGuard.Owner.ANONYMOUS;
+    return new CheckpointRenameGuard.Owner(queryId, runId, HOST, ProcessHandle.current().pid());
+  }
+
+  private static String hostName() {
+    try {
+      return java.net.InetAddress.getLocalHost().getHostName();
+    } catch (IOException | RuntimeException e) {
+      return null;
+    }
   }
 
   @Override
   public void renameTempFile(Path srcPath, Path dstPath, boolean overwriteIfPossible) {
     Recovery recovered;
-    try (CheckpointRenameGuard guard = CheckpointRenameGuard.acquire(local.pathToFile(dstPath).toPath())) {
+    try (CheckpointRenameGuard guard = CheckpointRenameGuard.acquire(local.pathToFile(dstPath).toPath(), owner())) {
       recovered = publish(srcPath, dstPath, overwriteIfPossible);
     } catch (IOException failure) {
       // Spark's close() *swallows* Hadoop FileAlreadyExistsException in overwrite mode. A failure
