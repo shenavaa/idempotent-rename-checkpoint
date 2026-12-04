@@ -225,24 +225,37 @@ write-site guard reports it, which is what that guard is for.
 
 Two EC2 hosts (Amazon Linux 2023, NFSv4.1) mounting one EFS filesystem, and a Spark 3.5.1
 standalone cluster on them (driver and one worker on host A, one worker on host B), four stateful
-queries per run with the checkpoint on the mount. One run of each, on 2026-12-03:
+queries per run with the checkpoint on the mount. One run of each on 2026-12-03, unless another
+date is given:
 
 | Scenario | Result |
 |---|---|
 | Holder killed with `kill -9` on A; B tries as the same query, then as another query | refused while alive; other query refused after death; same query took over |
 | `MULTI-CLIENT-PILOT.md`, all stages, two hosts | pass; the restart on B took over the reservation of the JVM halted on A |
 | A cut off from the mount target while holding; B polls as the same query (twice) | refused until 79 s and 85 s after the cut, then took over; A's process was alive throughout |
+| A cut off by dropping its packets, its rename issued just after the cut; B retries as the same query (twice, 2026-12-04) | B refused until 86 s after the cut, then took over and published; once A was reconnected its rename was applied and replaced B's file; both writers reported success |
+| Same, but A reconnected after 25 s (2026-12-04) | A's rename was applied; B was refused throughout and then failed with "Checkpoint already exists" |
 | No faults, 150 s | 0 query failures, results exact, nothing left behind |
 | 8 executor kills (`kill -9`) in 260 s | 0 query failures, results exact, 2 state file reservations taken over |
 | Same, before the overwrite fix above | 110 query failures; the queries could not get past the first retried state commit |
 | Driver killed 5 times at arbitrary moments, same queries restarted | 0 query failures, results exact |
 | Driver killed 16 times just after a reservation appeared, same queries restarted | 0 query failures, results exact; see below for what the kills left |
 
-In the cut-off scenario the old writer, once reconnected, found its lock gone (`Stale file
+In the first cut-off scenario the old writer, once reconnected, found its lock gone (`Stale file
 handle` writing through it) and failed its close without touching the new owner's marker. That
-was observed once. The second time, the cut-off writer had a rename in flight; the rename failed
-inside the client before the connection was restored and never reached the server, so what EFS
-does with a rename that arrives late from an expired client is **not** established by these runs.
+was observed once, while the new owner still held the reservation.
+
+In the 2026-12-04 runs the cut-off writer issued its rename just after the cut. Its packets were
+dropped, so the request stayed queued in its NFS client and first reached the server after the
+reconnection. Both times the restart on B took over 86 s after the cut and published the file. A
+was reconnected 106 s and 115 s after the cut. Its queued rename then succeeded, 5 s and 12 s
+later, and replaced the file B had published 25 s and 41 s earlier. B had released its
+reservation by then, so A found no marker, logged the "released although the unlink failed" WARN
+and reported its write as successful. Afterwards the file and its checksum matched each other and
+were A's. So on EFS a rename from a client whose locks the server has already released **is
+applied** when that client is reconnected, and this library does not prevent it; see "If a
+checkpoint is reserved". A rename that reached the server before the cut and lost only its reply
+was not tried in this scenario.
 
 None of the 16 timed driver kills landed between taking a reservation and the rename; all landed
 after the rename. In six of them the published file was then deleted by hand, with everything
@@ -250,13 +263,24 @@ stopped, to create a dead driver's reservation on an unpublished file; the resta
 over five (the sixth driver had already released). Only the pilot's halted JVM produced that
 state without such help.
 
-Real lost replies were produced on EFS only against an earlier build, before dead-owner takeover
-and the overwrite fix. Replies were dropped on the network between the client and the mount
-target while 16 threads wrote and deleted checkpoint files. A stock Spark manager reported 3
-writes as failed that had been applied (next to 3,510 successful writes in 180 s). This manager
-reported none in three runs (7,942 successful writes in 780 s) and logged 16 rename, 10 link and
-5 unlink recoveries. That test has not been repeated on the current build; here, lost replies
-together with takeover are covered by the simulated tests only.
+Real lost replies were produced on EFS by dropping replies on the network between the client and
+the mount target and then resetting the connection, about every 6 s, while 16 threads wrote
+checkpoint files. On the current build, on 2026-12-04, with Hive's `ProxyLocalFileSystem` on the
+classpath:
+
+| Manager and workload | Time | Writes reported successful | Reported failed although applied | Logged by this manager |
+|---|---|---|---|---|
+| Stock Spark, create then delete | 150 s | 2,785 | 2, and 1 other failed write | |
+| This manager, create then delete (two hosts) | 540 s | 5,401 | 0 | 12 rename, 3 link and 4 unlink recoveries |
+| This manager, replacing four files per thread, each read back | 300 s | 3,134, none with wrong content | 0 | 3 rename, 3 checksum rename, 3 link and 2 unlink recoveries |
+| This manager, same, writer killed 4 times and restarted as the same query (two hosts) | 2 × 140 s | 1,669 in the last 60 s; no write refused, failed or wrong in any round | 0 | 31 reservations taken over; 1 rename, 3 checksum rename and 3 link recoveries |
+
+An earlier build gave the same picture on 2026-12-03: stock Spark 3 of 3,513 writes, this manager
+none of 7,942.
+
+In the faulted runs without kills this manager also logged, six times, that a claim it had just
+created was already locked. Such a claim records `lock=none`, so its reservation would not be
+taken over if that writer died. The cause was not determined.
 
 Not run under faults: RocksDB state on a cluster, YARN, Kubernetes (the benchmark below ran on
 EMR on EKS, without faults and on an earlier build), any single run longer than five minutes, and
@@ -325,11 +349,13 @@ every claim records `lock=none`, a WARN is logged once, and nothing is ever take
 of a client it has not heard from for longer than its lease period (RFC 8881, section 8.4.3). If a
 driver is cut off from the filesystem for that long and the query is restarted elsewhere, the
 restart takes over while the first driver may still be running. This library cannot stop that
-driver, and a rename it had already sent can still be applied later and replace the restart's
-file. Spark has no fencing for two live drivers of one query either; before this feature the
-reservation happened to block the restart in that case, and now it does not. When the cut-off
-writer comes back it checks the marker, and if it is no longer its own it leaves it alone and
-fails its write; that check is best effort. Make sure whatever restarts the query (YARN,
+driver, and a rename it had already issued is applied when its host reaches the filesystem again,
+replacing the restart's file. On EFS that happened in both runs that tried it (see "What was run
+on Amazon EFS"). Spark has no fencing for two live drivers of one query either; before this
+feature the reservation happened to block the restart in that case, and now it does not. The
+cut-off writer checks the marker only after its rename. If another writer holds the marker, it
+leaves it alone and fails its write. If the restart has already released it, the old writer finds
+no marker and reports its write as successful. Make sure whatever restarts the query (YARN,
 Kubernetes, a supervisor) has really stopped the old driver first.
 
 Spark's own rule that one checkpoint has one live query is what makes a same-query takeover safe;
@@ -358,8 +384,8 @@ data/CRC pair, restore a verified checkpoint rather than guessing.
 - After a process dies its lock is free at once and the restart is not delayed. After its host
   fails, a reservation it held for a file it had not yet published should be refused until the
   lease expires. Give the restart several attempts spread over at least two minutes; a single
-  immediate retry can fail there. The delay was measured for a cut-off host (79 s and 85 s); a
-  failed host was not tested.
+  immediate retry can fail there. The delay was measured for a cut-off host (79 s to 86 s, four
+  measurements); a failed host was not tested.
 - Killed writers leave files behind that block nothing; see "If a checkpoint is reserved".
 
 ## Benchmark: EFS vs S3, and this manager's overhead
@@ -433,8 +459,8 @@ drawing conclusions for your workload; it prints a `RESULT_JSON` line with the f
   A restart on another host after a *host* failure is refused as "alive" until that lease expires
   and must retry; the lease length is set by the server and is not stated on the Amazon EFS quotas
   page, which does state that locks are advisory and limited to 512 per file. On one EFS
-  filesystem a cut-off holder was taken over 79 s and 85 s after it was cut off (two measurements;
-  see "What was run on Amazon EFS", including what those runs did not establish).
+  filesystem a cut-off holder was taken over 79 s to 86 s after it was cut off (four measurements;
+  see "What was run on Amazon EFS", including what happened to the cut-off writer's rename).
 - Reservations and claims left by killed writers for files that were already published are not
   cleaned up (see "If a checkpoint is reserved").
 - Only ambiguous renames are recovered. Genuine failures, a filesystem that still declines
