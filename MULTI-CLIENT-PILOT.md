@@ -102,3 +102,6 @@ keeps per-stage logs and marks `report.properties` as
 the lost reply is injected at Hadoop's rename boundary, not by dropping packets. A mounted pass
 does not prove server-side replay behavior, exactly-once delivery for other sinks, or production
 performance. Re-run on the target client/kernel, mount options, Spark build and access policy.
+
+The mounted sequence passed on Amazon EFS (NFSv4.1) with two EC2 hosts on 2026-12-03, reporting
+`mode=two-linux-nfs-clients`. The README lists what else was run there and what was not.

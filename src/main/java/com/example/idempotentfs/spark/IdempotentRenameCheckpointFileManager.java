@@ -41,6 +41,12 @@ import org.slf4j.LoggerFactory;
  * an existing destination by itself is never evidence of a successful overwrite. This is a
  * FileSystem-based manager for a locally mounted POSIX filesystem, not Spark's FileContext default.
  *
+ * <p>Each destination is reserved through {@link CheckpointRenameGuard} while it is published, and
+ * a reservation left by a dead writer of the same streaming query is taken over. A filesystem that
+ * returns false rather than replace an existing file (Hive's ProxyLocalFileSystem, which Spark
+ * distributions with Hive register for file://) is bypassed for that one rename, on the layer
+ * below it, when both inodes are provably unchanged.
+ *
  * <p>Enable with:
  * <pre>
  *   spark.sql.streaming.checkpointFileManagerClass=com.example.idempotentfs.spark.IdempotentRenameCheckpointFileManager

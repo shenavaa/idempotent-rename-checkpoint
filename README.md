@@ -89,6 +89,8 @@ or the batch output commit protocol. These rename files outside the checkpoint m
   being deployed: this extension uses Spark implementation classes, not a stable cross-version API.
 - Java 17
 - A checkpoint directory on the shared mount described above (local disk is sufficient for tests)
+- For automatic recovery after a crashed writer: an NFSv4 mount, or a filesystem mounted by a
+  single host. Elsewhere a crashed writer's reservation has to be removed by an operator.
 
 ## Use it
 
@@ -163,6 +165,11 @@ for the runtime JAR, or use `pilot` for the validation JAR. To consume from Mave
 repository URL, enable snapshots for `-SNAPSHOT` versions, and [configure read credentials](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-apache-maven-registry)
 (`read:packages` on a classic token for a local client, even for a public Maven package).
 
+Builds `20261202.030519-1` and `20261203.004359-2` of `0.1.1-SNAPSHOT` predate dead-owner takeover
+and the overwrite fix described under "What this library does". On a Spark distribution with Hive
+they fail every retried state store commit. Maven resolves the newest build of a snapshot; run it
+with `-U` if an older build is cached locally.
+
 ## Tests
 
 `mvn test` runs the full suite against upstream Spark 3.5.1. It simulates lost RENAME replies in a Hadoop
@@ -192,6 +199,28 @@ This project's own test classpath has no Hive jar, so `file://` resolves to Hado
 `LocalFileSystem` there. The overwrite failure described above was invisible to `mvn test` and
 only appeared on a real cluster. Run the tests against your distribution's jars as well.
 
+### Run the tests against your distribution's jars
+
+From the project root (the tests write under `target/`), after `mvn -B clean package`:
+
+```sh
+SPARK_JARS=${SPARK_JARS:-/usr/lib/spark/jars}      # the distribution's jar directory
+REPO=${REPO:-$HOME/.m2/repository}                 # where Maven put JUnit
+opens=$(grep -oE -- '--add-opens=[^ <]+' pom.xml | tr '\n' ' ')
+junit="$REPO/junit/junit/4.13.2/junit-4.13.2.jar:$REPO/org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar"
+tests=$(cd target/test-classes && find . -name '*Test.class' ! -name '*$*' \
+  ! -name CheckpointFileManagerContractTest.class | sed 's|^\./||; s|\.class$||; s|/|.|g')
+java ${TEST_OPTS:-} $opens -cp "target/classes:target/test-classes:$junit:$SPARK_JARS/*" \
+  org.junit.runner.JUnitCore $tests
+```
+
+The classes are compiled against upstream Spark 3.5.1 and run against the distribution's jars.
+With the EMR 7.14 jars (Spark 3.5.8-amzn-0, Hadoop 3.4.2-amzn-2, hive-exec 2.3.9-amzn-4) all 115
+tests pass when
+`TEST_OPTS=-Dcheckpoint.test.batchCommitRenameCaller=org.apache.spark.internal.io.CommitProtocolUtils`
+is set: EMR moved the batch output commit's rename into that class, and without the property the
+write-site guard reports it, which is what that guard is for.
+
 ### What was run on Amazon EFS
 
 Two EC2 hosts (Amazon Linux 2023, NFSv4.1) mounting one EFS filesystem, and a Spark 3.5.1
@@ -220,6 +249,18 @@ after the rename. In six of them the published file was then deleted by hand, wi
 stopped, to create a dead driver's reservation on an unpublished file; the restarted driver took
 over five (the sixth driver had already released). Only the pilot's halted JVM produced that
 state without such help.
+
+Real lost replies were produced on EFS only against an earlier build, before dead-owner takeover
+and the overwrite fix. Replies were dropped on the network between the client and the mount
+target while 16 threads wrote and deleted checkpoint files. A stock Spark manager reported 3
+writes as failed that had been applied (next to 3,510 successful writes in 180 s). This manager
+reported none in three runs (7,942 successful writes in 780 s) and logged 16 rename, 10 link and
+5 unlink recoveries. That test has not been repeated on the current build; here, lost replies
+together with takeover are covered by the simulated tests only.
+
+Not run under faults: RocksDB state on a cluster, YARN, Kubernetes (the benchmark below ran on
+EMR on EKS, without faults and on an earlier build), any single run longer than five minutes, and
+the failure of a whole host.
 
 ## Validating on your mount
 
@@ -270,6 +311,11 @@ manager resolves the common case itself. It applies no timeout of its own:
   identity), a claim whose owner could not lock, a writer that has no Spark identity itself, or a
   filesystem whose locks are not known to be shared by all of its clients.
 
+Inside a streaming query the manager reads the query id and run id from Spark, on the driver and
+in every task. A writer outside a query has no identity and takes nothing over, unless both
+`idempotentfs.checkpoint.queryId` and `idempotentfs.checkpoint.runId` are set in its Hadoop
+configuration.
+
 Locks are trusted only on NFSv4 (`nfs4`, which is what Amazon EFS mounts as) and on filesystems
 that a single host mounts (ext4, xfs, tmpfs, overlay, APFS and similar). On NFSv3 a lock can be
 local to one client (`nolock`, `local_lock`), so there, and on any unrecognized filesystem type,
@@ -303,6 +349,18 @@ held it and whether it was locked. Inspect the named data and `.crc` against the
 batch. Back up the checkpoint before removing only a confirmed orphan pair. Never remove a marker
 by age, clean them up with a wildcard, or remove one while writers are live. If unsure of the
 data/CRC pair, restore a verified checkpoint rather than guessing.
+
+### Restarting a query automatically
+
+- Restart only after the old driver process has been seen to exit. A restart triggered by a
+  missed heartbeat or a node marked lost can start while the old driver is still running on a
+  host that cannot be reached, which is the case described above.
+- After a process dies its lock is free at once and the restart is not delayed. After its host
+  fails, a reservation it held for a file it had not yet published should be refused until the
+  lease expires. Give the restart several attempts spread over at least two minutes; a single
+  immediate retry can fail there. The delay was measured for a cut-off host (79 s and 85 s); a
+  failed host was not tested.
+- Killed writers leave files behind that block nothing; see "If a checkpoint is reserved".
 
 ## Benchmark: EFS vs S3, and this manager's overhead
 
@@ -386,6 +444,14 @@ drawing conclusions for your workload; it prints a `RESULT_JSON` line with the f
 ## Files
 
 - `src/main/java/com/example/idempotentfs/spark/IdempotentRenameCheckpointFileManager.java`: the manager
+- `src/main/java/com/example/idempotentfs/spark/CheckpointRenameGuard.java`: the destination
+  reservation (claim, hard link, lock, dead-owner takeover)
 - `src/main/java/com/example/idempotentfs/spark/example/CheckpointDemo.java`: sample application
 - `src/test/java/...`: unit and integration tests (fault simulation, Spark write-path guard)
-- `scripts/`: helper scripts, including the checkpoint benchmark `ss_checkpoint_bench.py`
+- `src/test/java/.../pilot/`: the multi-client pilot, packaged as the `-pilot.jar`
+- `MULTI-CLIENT-PILOT.md`: how to run the pilot on two clients of your mount
+- `RELEASE-CHECKLIST.md`: provenance checks before publishing
+- `scripts/run-demo.sh`, `scripts/run-multi-client.sh`: launchers for the sample and the pilot
+- `scripts/ss_checkpoint_bench.py`: the checkpoint benchmark
+- `scripts/stage-maven-package.py`, `.github/workflows/publish-maven.yml`: verify and publish the
+  two jars
